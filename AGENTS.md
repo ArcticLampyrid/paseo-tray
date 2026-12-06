@@ -20,7 +20,9 @@ Never test against the user's real daemon (`~/.paseo`, port 6767); use a scratch
 another port ([docs/development.md](docs/development.md)).
 
 ## Principles
-
+- **Taste matters:** Philosophy first, engineering second. Prioritize conceptual elegance
+  and strategic simplicity: reuse proven tools, validate once into strict types, hide
+  complexity behind minimal interfaces, and fail fast.
 - **Data flows one way:** events → pure `state::update` → new state + effects → effects
   run → more events. Behaviour belongs in `update`, with a unit test; keep I/O out of
   `state.rs` and `view.rs`.

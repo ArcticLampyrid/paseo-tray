@@ -57,30 +57,23 @@ fn write_temp(temp: &Path, target: &Path, contents: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("paseo-tray-fsutil-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn replaces_contents_and_leaves_no_temp_files() {
-        let dir = scratch("replace");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let file = dir.join("a.json");
         write_atomically(&file, "one").unwrap();
         write_atomically(&file, "two").unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "two");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
     }
 
     #[cfg(unix)]
     #[test]
     fn new_files_are_owner_only_and_existing_modes_are_kept() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = scratch("mode");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let file = dir.join("a.json");
         write_atomically(&file, "x").unwrap();
         assert_eq!(
@@ -93,13 +86,13 @@ mod tests {
             fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o640
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn writes_through_a_symlink() {
-        let dir = scratch("link");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let real = dir.join("real.json");
         let link = dir.join("link.json");
         fs::write(&real, "old").unwrap();
@@ -110,6 +103,5 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -9,11 +9,16 @@ tray starts. Every key is optional.
 
 ```toml
 cli_path = "/usr/local/bin/paseo"   # omit to search PATH
-home = "/home/me/.paseo"            # passed as --home; omit for paseo's default (~/.paseo)
+home = "/home/me/.paseo"            # daemon home; omit for $PASEO_HOME, else ~/.paseo
 auto_start_daemon  = true           # start the daemon when the tray launches
 auto_stop_daemon   = true           # stop the daemon when the tray quits
-poll_interval_secs = 5              # how often to check the daemon, at least 1
+poll_interval_secs = 5              # safety-net re-check interval, at least 1
 ```
+
+The tray notices changes to the daemon's lock and config files immediately, so
+`poll_interval_secs` only bounds how late it can be about things that leave no trace on
+disk (a daemon that crashes, or relay changes applied live). A check takes well under a
+millisecond and starts no processes.
 
 ## Daemon lifecycle
 

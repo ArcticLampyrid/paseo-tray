@@ -4,8 +4,8 @@ Guidance for AI agents and contributors working on `paseo-tray`.
 
 ## What this is
 
-A Rust system tray app (Slint UI and `SystemTrayIcon`) that observes and controls the
-Paseo daemon through the `paseo` CLI. Linux is the primary target.
+A Rust system tray app (Slint UI and `SystemTrayIcon`) for the Paseo daemon: it observes
+the daemon through paseo's own files and local RPC, and controls it through the `paseo` CLI. Linux is the primary target.
 
 ## Commands
 
@@ -24,7 +24,8 @@ another port ([docs/development.md](docs/development.md)).
 - **Data flows one way:** events → pure `state::update` → new state + effects → effects
   run → more events. Behaviour belongs in `update`, with a unit test; keep I/O out of
   `state.rs` and `view.rs`.
-- **Single source of truth.** Daemon facts come from the CLI, never cached in settings.
+- **Single source of truth.** Daemon facts come from paseo's own files and local RPC
+  (`home.rs`, `rpc.rs`), never from the CLI and never cached in settings.
   The tray's own settings file is its only persistent state. Every `paseo` invocation goes
   through `Cli::argv`.
 - **Immutable by default.** State is cloned and replaced. Other threads reach the UI only

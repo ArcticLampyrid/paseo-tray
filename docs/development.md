@@ -17,6 +17,9 @@ compiled from `ui/*.slint` by `build.rs`.
 
 The tray starts and stops daemons. Point it at a throwaway home on a different port:
 
+`PASEO_HOME` counts too: if it is set in your shell (it is inside a Paseo agent session),
+always pass `--home` or override it.
+
 ```sh
 paseo daemon config set --home /tmp/paseo-scratch daemon.listen 127.0.0.1:6799
 
@@ -40,6 +43,15 @@ PASEO_PASSWORD=pw paseo --host 127.0.0.1:6799 ls      # accepted
 PASEO_PASSWORD=wrong paseo --host 127.0.0.1:6799 ls   # "Incorrect password"
 ```
 
+## Status interoperability test and timing
+
+With a scratch home (daemon running or stopped), an ignored test observes it through the
+real files and RPC, then reports per-poll latency and CPU over 1000 polls:
+
+```sh
+PASEO_TRAY_TEST_HOME=/tmp/paseo-scratch cargo test --release -- --ignored --nocapture daemon::interop
+```
+
 ## Daemon config interoperability test
 
 With a daemon running on a scratch home, an ignored test checks that the daemon settings
@@ -47,7 +59,7 @@ edits are reported correctly (relay applies live; address and WebUI need a resta
 restores the config afterwards:
 
 ```sh
-PASEO_TRAY_TEST_HOME=/tmp/paseo-scratch cargo test -- --ignored daemon::interop
+PASEO_TRAY_TEST_HOME=/tmp/paseo-scratch cargo test -- --ignored daemon_config::interop
 ```
 
 ## Inspecting the tray without looking at it

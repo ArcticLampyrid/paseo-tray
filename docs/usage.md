@@ -9,7 +9,7 @@ The Paseo logo on a rounded square. The colour shows the daemon status:
 | green square            | daemon running                                      |
 | grey outline, grey logo | daemon stopped                                      |
 | amber square            | checking, starting, stopping, restarting, reloading |
-| red square              | the `paseo` CLI is missing or failing               |
+| red square              | unavailable: the `paseo` CLI is missing, or the daemon's files or local connection could not be read (the menu shows why) |
 
 Only "stopped" differs by shape; the other states are told apart by colour alone.
 
@@ -23,7 +23,7 @@ right-click):
 | stopped                           | start the daemon                         |
 | running, WebUI enabled            | open the WebUI                           |
 | running, WebUI disabled           | nothing                                  |
-| `paseo` missing or failing        | open the tray settings                   |
+| unavailable                       | open the tray settings                   |
 | busy, or before the first check   | nothing                                  |
 
 ## Menu

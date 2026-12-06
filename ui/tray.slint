@@ -13,10 +13,12 @@ export component Tray inherits SystemTrayIcon {
     in property <bool> can-control;
     /// Running and idle: commands that need a live daemon are enabled.
     in property <bool> live;
+    /// The WebUI feature is enabled.
     in property <bool> web-ui;
-    /// The daemon's config is readable, so address/relay/WebUI can be edited.
+    /// The WebUI can be opened right now.
+    in property <bool> web-ui-open;
+    /// The daemon's config is readable, so it can be edited and its log opened.
     in property <bool> daemon-known;
-    in property <bool> has-log;
     in property <bool> quit-stops-daemon;
     /// Receives an `Action` id.
     callback choose(string);
@@ -60,7 +62,7 @@ export component Tray inherits SystemTrayIcon {
         }
         if root.web-ui : MenuItem {
             title: "Open WebUI";
-            enabled: root.live;
+            enabled: root.web-ui-open;
             activated => { root.choose("OpenWebUi"); }
         }
         if !root.web-ui && root.daemon-known : MenuItem {
@@ -94,7 +96,7 @@ export component Tray inherits SystemTrayIcon {
             }
             MenuItem {
                 title: "View daemon log";
-                enabled: root.has-log;
+                enabled: root.daemon-known;
                 activated => { root.choose("OpenLog"); }
             }
         }

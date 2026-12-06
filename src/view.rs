@@ -2,7 +2,7 @@
 //! `ui/tray.slint`; this decides what is shown, enabled, and which icon to use.
 
 use crate::{
-    daemon::{Snapshot, Status},
+    daemon::{Daemon, Snapshot, State, Status},
     icon::Tone,
     state::AppState,
 };
@@ -19,10 +19,12 @@ pub struct View {
     pub can_control: bool,
     /// Running and idle: commands that need a live daemon are enabled.
     pub live: bool,
+    /// The WebUI feature is enabled in the daemon's config.
     pub web_ui: bool,
-    /// The daemon's config was read, so its address, relay and WebUI can be edited.
+    /// Idle, and the running daemon serves the WebUI at a browsable address.
+    pub web_ui_open: bool,
+    /// The daemon's config was read, so it can be edited and its log opened.
     pub daemon_known: bool,
-    pub has_log: bool,
     pub quit_stops_daemon: bool,
     pub tone: Tone,
     pub tooltip: String,
@@ -30,20 +32,20 @@ pub struct View {
 
 pub fn view(state: &AppState) -> View {
     let status = state.status();
-    let snapshot = state.snapshot.as_ref();
+    let daemon = state.snapshot.as_ref().and_then(Snapshot::known);
     let idle = state.busy.is_none();
     let observed = state.observed();
-    let error = state
-        .last_error
-        .as_ref()
-        .or(snapshot.and_then(|s| s.error.as_ref()));
+    let error = state.last_error.as_ref().or(match &state.snapshot {
+        Some(Snapshot::Unavailable(reason)) => Some(reason),
+        _ => None,
+    });
 
     View {
         status_line: format!("{} Status: {}", Tone::of(status).dot(), status.label()),
-        address_line: snapshot.map_or_else(|| "Address: unknown".into(), address_line),
+        address_line: daemon.map_or_else(|| "Address: unknown".into(), address_line),
         relay_line: format!(
             "Relay: {}",
-            if snapshot.is_some_and(|s| s.relay_enabled) {
+            if daemon.is_some_and(Daemon::relay_enabled) {
                 "enabled"
             } else {
                 "disabled"
@@ -57,20 +59,19 @@ pub fn view(state: &AppState) -> View {
                 Some(Status::Running | Status::Starting | Status::Stopped)
             ),
         live: idle && observed == Some(Status::Running),
-        web_ui: snapshot.is_some_and(|s| s.web_ui_enabled),
-        daemon_known: snapshot.is_some_and(Snapshot::is_known),
-        has_log: snapshot.is_some_and(|s| s.log_path.is_some()),
+        web_ui: daemon.is_some_and(|d| d.config.web_ui_enabled),
+        web_ui_open: idle && daemon.is_some_and(|d| d.web_ui_url().is_some()),
+        daemon_known: daemon.is_some(),
         quit_stops_daemon: state.settings.auto_stop_daemon,
         tone: Tone::of(status),
         tooltip: format!("Paseo daemon: {}", status.label()),
     }
 }
 
-fn address_line(s: &Snapshot) -> String {
-    match (&s.listen, &s.configured_listen) {
-        (Some(live), _) => format!("Address: {live}"),
-        (None, Some(configured)) => format!("Address: {configured} (configured)"),
-        (None, None) => "Address: unknown".into(),
+fn address_line(daemon: &Daemon) -> String {
+    match &daemon.state {
+        State::Running { endpoint, .. } => format!("Address: {endpoint}"),
+        _ => format!("Address: {} (configured)", daemon.config.listen),
     }
 }
 
@@ -87,52 +88,85 @@ fn summarize(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Settings;
+    use crate::{config::Settings, home::Config};
 
-    fn with(status: Status, web_ui_enabled: bool) -> AppState {
-        let mut state = AppState::new(Settings::default(), false);
-        state.snapshot = Some(Snapshot {
-            status,
-            listen: Some("127.0.0.1:6767".into()),
-            configured_listen: None,
+    fn with(state: State, web_ui_enabled: bool) -> AppState {
+        let mut app = AppState::new(Settings::default(), false);
+        app.snapshot = Some(Snapshot::Known(Daemon {
+            config: Config {
+                listen: "0.0.0.0:6767".into(),
+                relay_enabled: false,
+                web_ui_enabled,
+                log_path: "/tmp/daemon.log".into(),
+            },
+            state,
+        }));
+        app
+    }
+
+    fn running() -> State {
+        State::Running {
+            endpoint: crate::rpc::Endpoint::parse("127.0.0.1:6767").unwrap(),
             relay_enabled: true,
-            web_ui_enabled,
-            home: None,
-            log_path: None,
-            error: None,
-        });
-        state
+        }
     }
 
     #[test]
     fn running_view_shows_status_address_relay_and_webui() {
-        let v = view(&with(Status::Running, true));
+        let v = view(&with(running(), true));
         assert_eq!(v.status_line, "🟢 Status: running");
         assert_eq!(v.address_line, "Address: 127.0.0.1:6767");
         assert_eq!(v.relay_line, "Relay: enabled");
-        assert!(v.daemon_up && v.live && v.can_control && v.web_ui && v.daemon_known);
+        assert!(
+            v.daemon_up && v.live && v.can_control && v.web_ui && v.web_ui_open && v.daemon_known
+        );
         assert_eq!(v.tone, Tone::Ok);
     }
 
     #[test]
     fn webui_hidden_when_feature_disabled() {
-        assert!(!view(&with(Status::Running, false)).web_ui);
+        assert!(!view(&with(running(), false)).web_ui);
+    }
+
+    #[test]
+    fn webui_on_a_unix_socket_is_shown_but_cannot_be_opened() {
+        let unix = State::Running {
+            endpoint: crate::rpc::Endpoint::Unix("/run/paseo.sock".into()),
+            relay_enabled: false,
+        };
+        let v = view(&with(unix, true));
+        assert!(v.web_ui && v.live && !v.web_ui_open);
+        assert_eq!(v.address_line, "Address: unix:///run/paseo.sock");
     }
 
     #[test]
     fn stopped_view_offers_start_and_disables_live_commands() {
-        let v = view(&with(Status::Stopped, true));
+        let v = view(&with(State::Stopped, true));
         assert!(!v.daemon_up && !v.live && v.can_control);
+        assert_eq!(v.address_line, "Address: 0.0.0.0:6767 (configured)");
+        assert_eq!(v.relay_line, "Relay: disabled", "the configured relay");
         assert_eq!(v.tone, Tone::Idle);
     }
 
     #[test]
     fn busy_overrides_status_and_locks_controls() {
-        let mut state = with(Status::Running, true);
+        let mut state = with(running(), true);
         state.busy = Some(Status::Restarting);
         let v = view(&state);
         assert_eq!(v.status_line, "🟡 Status: restarting…");
         assert!(!v.can_control && !v.live);
+    }
+
+    #[test]
+    fn unavailable_shows_the_reason_and_locks_daemon_items() {
+        let mut state = AppState::new(Settings::default(), false);
+        state.snapshot = Some(Snapshot::Unavailable("invalid config\nmore".into()));
+        let v = view(&state);
+        assert_eq!(v.error_line, "Error: invalid config");
+        assert_eq!(v.address_line, "Address: unknown");
+        assert!(!v.daemon_known && !v.can_control);
+        assert_eq!(v.tone, Tone::Error);
+        assert_eq!(v, view(&state), "same state, same view: nothing to redraw");
     }
 
     #[test]

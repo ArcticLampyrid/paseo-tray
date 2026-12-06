@@ -4,7 +4,7 @@
 use crate::daemon::Status;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tone {
     Ok,
     Idle,

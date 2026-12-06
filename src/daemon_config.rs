@@ -1,8 +1,10 @@
 //! The daemon settings the tray can edit: one table (`FIELDS`) drives the dialog, the
-//! reading of `config.json` values and the `paseo daemon config` edits.
+//! reading of `config.json` values and the `paseo daemon config` edits that save them.
 //! Paths, defaults and restart needs follow https://paseo.sh/docs/configuration.md and
 //! the `paseo.config.v1` schema.
 
+use crate::cli::Cli;
+use serde::Deserialize;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,11 +233,18 @@ fn text_of(kind: Kind, value: Option<&Value>) -> String {
     }
 }
 
-/// The form for a `config.json` value (as printed by `paseo daemon config get`).
+/// The form for a `config.json` value (as read by `home::read_config`).
 pub fn read(config: &Value) -> Form {
     FIELDS
         .iter()
-        .map(|f| text_of(f.kind, lookup(config, f.path)))
+        .map(|f| {
+            let value = lookup(config, f.path).or_else(|| match f.path {
+                // Upstream reads the legacy name when the current one is unset.
+                "daemon.hostnames" => lookup(config, "daemon.allowedHosts"),
+                _ => None,
+            });
+            text_of(f.kind, value)
+        })
         .collect()
 }
 
@@ -291,6 +300,58 @@ pub fn with_flag_on(mut form: Form, path: &str) -> Form {
     form
 }
 
+/// Saves the edits through paseo (a running daemon applies what it can live). Returns the
+/// config paths that only take effect after a daemon restart. `undo[i]` reverses `edits[i]`;
+/// if an edit fails, the ones already saved are rolled back so a save is all or nothing.
+pub fn apply(cli: &Cli, edits: &[Edit], undo: &[Edit]) -> anyhow::Result<Vec<String>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SetResult {
+        #[serde(default)]
+        restart_required_paths: Vec<String>,
+    }
+    apply_with_rollback(edits, undo, |edit| {
+        let mut args = edit.args();
+        args.push("--json".into());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        Ok(cli.json::<SetResult>(&args)?.restart_required_paths)
+    })
+}
+
+fn apply_with_rollback(
+    edits: &[Edit],
+    undo: &[Edit],
+    mut run: impl FnMut(&Edit) -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<Vec<String>> {
+    let mut restart_required = Vec::new();
+    for (done, edit) in edits.iter().enumerate() {
+        match run(edit) {
+            Ok(paths) => {
+                for path in paths {
+                    if !restart_required.contains(&path) {
+                        restart_required.push(path);
+                    }
+                }
+            }
+            Err(error) => {
+                // Best effort, newest first. The failed edit itself was rejected whole by paseo.
+                let failed_rollback = undo
+                    .iter()
+                    .take(done)
+                    .rev()
+                    .filter(|edit| run(edit).is_err())
+                    .count();
+                return Err(if failed_rollback == 0 {
+                    error.context("nothing was changed")
+                } else {
+                    error.context("some changes could not be rolled back; check config.json")
+                });
+            }
+        }
+    }
+    Ok(restart_required)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +390,10 @@ mod tests {
         }));
         assert_eq!(form[index("daemon.listen")], "0.0.0.0:80");
         assert_eq!(form[index("daemon.hostnames")], "a, b");
+        let legacy = read(&json!({ "daemon": { "allowedHosts": ["old"] } }));
+        assert_eq!(legacy[index("daemon.hostnames")], "old");
+        let both = json!({ "daemon": { "hostnames": ["new"], "allowedHosts": ["old"] } });
+        assert_eq!(read(&both)[index("daemon.hostnames")], "new");
         assert_eq!(form[index("daemon.relay.enabled")], "true");
         assert_eq!(form[index("log.file.rotate.maxFiles")], "5");
         assert_eq!(
@@ -437,5 +502,86 @@ mod tests {
     fn enabling_a_flag() {
         let form = with_flag_on(read(&json!({})), "features.webUi.enabled");
         assert_eq!(form[index("features.webUi.enabled")], "true");
+    }
+    #[test]
+    fn a_failed_edit_rolls_back_the_earlier_ones() {
+        let set = |path, value: &str| Edit::Set {
+            path,
+            value: value.into(),
+            literal: true,
+        };
+        let edits = [set("a", "new"), set("b", "new"), set("c", "new")];
+        let undo = [set("a", "old"), set("b", "old"), set("c", "old")];
+        let mut log = Vec::new();
+        let result = apply_with_rollback(&edits, &undo, |edit| {
+            let Edit::Set { path, value, .. } = edit else {
+                unreachable!()
+            };
+            log.push(format!("{path}={value}"));
+            if *path == "b" && value == "new" {
+                anyhow::bail!("rejected")
+            }
+            Ok(vec![])
+        });
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("rejected") && message.contains("nothing was changed"));
+        assert_eq!(log, ["a=new", "b=new", "a=old"]);
+    }
+
+    #[test]
+    fn restart_paths_are_collected_once() {
+        let edit = Edit::Unset { path: "x" };
+        let paths = apply_with_rollback(&[edit.clone(), edit], &[], |_| Ok(vec!["p".into()]));
+        assert_eq!(paths.unwrap(), ["p"]);
+    }
+}
+
+#[cfg(test)]
+mod interop {
+    use super::*;
+    use crate::{config::Settings, home::read_config};
+
+    /// Needs a running daemon on a scratch home:
+    /// `PASEO_TRAY_TEST_HOME=/tmp/scratch cargo test -- --ignored daemon_config::interop`
+    #[test]
+    #[ignore]
+    fn relay_applies_live_but_address_and_webui_need_a_restart() {
+        let home = std::env::var("PASEO_TRAY_TEST_HOME").expect("PASEO_TRAY_TEST_HOME");
+        let cli = Cli::new(&Settings {
+            home: Some(home.into()),
+            ..Settings::default()
+        })
+        .unwrap();
+        let current = || read(&read_config(cli.home()).unwrap());
+        let before = current();
+        let change = |paths: &[(&str, &str)]| {
+            let mut to = before.clone();
+            for (path, text) in paths {
+                let i = FIELDS.iter().position(|f| f.path == *path).unwrap();
+                to[i] = text.to_string();
+            }
+            edits(&before, &to).unwrap()
+        };
+        let relay_on = if before[1] == "true" { "false" } else { "true" };
+        assert_eq!(
+            apply(&cli, &change(&[("daemon.relay.enabled", relay_on)]), &[]).unwrap(),
+            Vec::<String>::new()
+        );
+        let restart = apply(
+            &cli,
+            &change(&[
+                ("features.webUi.enabled", "true"),
+                ("daemon.listen", "127.0.0.1:6797"),
+            ]),
+            &[],
+        )
+        .unwrap();
+        assert!(
+            restart.iter().any(|path| path == "daemon.listen"),
+            "{restart:?}"
+        );
+        // put it back
+        apply(&cli, &edits(&current(), &before).unwrap(), &[]).unwrap();
+        assert_eq!(current(), before);
     }
 }

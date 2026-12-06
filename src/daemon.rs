@@ -1,11 +1,17 @@
-//! Observed daemon state: one `Snapshot` per poll, parsed from the paseo CLI.
+//! Observing the daemon: one `Snapshot` per poll, read from paseo's own files and local RPC
+//! without running the CLI. Mirrors what `paseo daemon status` reports (upstream
+//! `packages/cli/src/commands/daemon/status.ts`): the lifecycle comes from the instance
+//! lock, the live relay state from `daemon.get_status`.
 
-use crate::{cli::Cli, daemon_config::Edit};
-use serde::Deserialize;
-use std::path::PathBuf;
+use crate::{
+    cli::Cli,
+    home::{Config, Credential, Lock},
+    rpc::{self, Endpoint},
+};
+use anyhow::Result;
 
-/// What the tray shows. `Snapshot` only ever holds the first four; the
-/// transitional ones are overlaid by `state::AppState` while a command runs.
+/// What the tray shows. A `Snapshot` only yields `Running`, `Starting`, `Stopped` and
+/// `Unavailable`; the transitional ones are overlaid by `state::AppState` while a command runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Checking,
@@ -34,262 +40,254 @@ impl Status {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Snapshot {
-    pub status: Status,
-    pub listen: Option<String>,
-    pub configured_listen: Option<String>,
-    pub relay_enabled: bool,
-    pub web_ui_enabled: bool,
-    pub home: Option<PathBuf>,
-    pub log_path: Option<PathBuf>,
-    pub error: Option<String>,
+pub enum Snapshot {
+    /// The daemon could not be observed, for this reason. Never read as "stopped".
+    Unavailable(String),
+    Known(Daemon),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Daemon {
+    pub config: Config,
+    pub state: State,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    Stopped,
+    /// The supervisor holds the lock but has not bound its listener yet.
+    Starting,
+    Running {
+        endpoint: Endpoint,
+        relay_enabled: bool,
+    },
 }
 
 impl Snapshot {
-    fn unavailable(error: String) -> Self {
-        Self {
-            status: Status::Unavailable,
-            listen: None,
-            configured_listen: None,
-            relay_enabled: false,
-            web_ui_enabled: false,
-            home: None,
-            log_path: None,
-            error: Some(error),
+    pub fn status(&self) -> Status {
+        match self {
+            Snapshot::Unavailable(_) => Status::Unavailable,
+            Snapshot::Known(daemon) => match daemon.state {
+                State::Stopped => Status::Stopped,
+                State::Starting => Status::Starting,
+                State::Running { .. } => Status::Running,
+            },
         }
     }
 
+    pub fn known(&self) -> Option<&Daemon> {
+        match self {
+            Snapshot::Known(daemon) => Some(daemon),
+            Snapshot::Unavailable(_) => None,
+        }
+    }
+}
+
+impl Daemon {
+    /// The live relay state while running, else what the config will apply.
+    pub fn relay_enabled(&self) -> bool {
+        match self.state {
+            State::Running { relay_enabled, .. } => relay_enabled,
+            _ => self.config.relay_enabled,
+        }
+    }
+
+    /// Only while running with the WebUI enabled, on a TCP address.
     pub fn web_ui_url(&self) -> Option<String> {
-        if !self.web_ui_enabled || self.status != Status::Running {
-            return None;
+        match &self.state {
+            State::Running { endpoint, .. } if self.config.web_ui_enabled => endpoint.http_url(),
+            _ => None,
         }
-        let (host, port) = self.listen.as_deref()?.rsplit_once(':')?;
-        port.parse::<u16>().ok()?;
-        let host = match host {
-            "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
-            h => h,
+    }
+}
+
+/// Observes one daemon home, keeping a connection to its running instance between polls.
+pub struct Observer {
+    cli: Cli,
+    cli_installed: bool,
+    connection: Option<(Lock, rpc::Connection)>,
+}
+
+impl Observer {
+    pub fn new(cli: Cli) -> Self {
+        Self {
+            cli,
+            cli_installed: false,
+            connection: None,
+        }
+    }
+
+    pub fn observe(&mut self) -> Snapshot {
+        self.read().map_or_else(
+            |e| {
+                self.connection = None;
+                Snapshot::Unavailable(format!("{e:#}"))
+            },
+            Snapshot::Known,
+        )
+    }
+
+    fn read(&mut self) -> Result<Daemon> {
+        // Without the CLI the tray cannot control the daemon, so it must not offer to.
+        // Checked until found, then trusted for this target.
+        if !self.cli_installed {
+            self.cli.ensure_installed()?;
+            self.cli_installed = true;
+        }
+        let home = self.cli.home();
+        let config = Config::read(home)?;
+        let state = match Lock::read_live(home)? {
+            None => State::Stopped,
+            Some(lock) => match lock.listen.clone() {
+                None => State::Starting,
+                Some(endpoint) => State::Running {
+                    relay_enabled: self.status(&lock, &endpoint)?.relay_enabled,
+                    endpoint,
+                },
+            },
         };
-        Some(if host.contains(':') && !host.starts_with('[') {
-            format!("http://[{host}]:{port}")
-        } else {
-            format!("http://{host}:{port}")
-        })
+        if !matches!(state, State::Running { .. }) {
+            self.connection = None;
+        }
+        Ok(Daemon { config, state })
     }
-}
 
-impl Snapshot {
-    /// Whether the daemon's config could be read (so it makes sense to edit it).
-    pub fn is_known(&self) -> bool {
-        self.status != Status::Unavailable
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawSetResult {
-    #[serde(default)]
-    restart_required_paths: Vec<String>,
-}
-
-/// Saves the edits (a running daemon applies what it can live). Returns the config
-/// paths that only take effect after a daemon restart. `undo[i]` reverses `edits[i]`;
-/// if an edit fails, the ones already saved are rolled back so a save is all or nothing.
-pub fn apply_edits(cli: &Cli, edits: &[Edit], undo: &[Edit]) -> anyhow::Result<Vec<String>> {
-    apply_with_rollback(edits, undo, |edit| {
-        let mut args = edit.args();
-        args.push("--json".into());
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        Ok(cli.json::<RawSetResult>(&args)?.restart_required_paths)
-    })
-}
-
-fn apply_with_rollback(
-    edits: &[Edit],
-    undo: &[Edit],
-    mut run: impl FnMut(&Edit) -> anyhow::Result<Vec<String>>,
-) -> anyhow::Result<Vec<String>> {
-    let mut restart_required = Vec::new();
-    for (done, edit) in edits.iter().enumerate() {
-        match run(edit) {
-            Ok(paths) => {
-                for path in paths {
-                    if !restart_required.contains(&path) {
-                        restart_required.push(path);
-                    }
-                }
-            }
-            Err(error) => {
-                // Best effort, newest first. The failed edit itself was rejected whole by paseo.
-                let failed_rollback = undo
-                    .iter()
-                    .take(done)
-                    .rev()
-                    .filter(|edit| run(edit).is_err())
-                    .count();
-                return Err(if failed_rollback == 0 {
-                    error.context("nothing was changed")
-                } else {
-                    error.context("some changes could not be rolled back; check config.json")
-                });
+    /// Asks the instance holding `lock`, reusing the connection to it if there is one.
+    fn status(&mut self, lock: &Lock, endpoint: &Endpoint) -> Result<rpc::DaemonStatus> {
+        let reused = self.connection.take().filter(|(owner, _)| owner == lock);
+        if let Some((owner, mut connection)) = reused {
+            // The daemon may have closed an idle connection; then connect afresh, once.
+            if let Ok(status) = connection.status() {
+                self.connection = Some((owner, connection));
+                return Ok(status);
             }
         }
+        let credential = Credential::read(self.cli.home())?;
+        let mut connection = rpc::Connection::open(endpoint, credential.as_ref())
+            .map_err(|e| e.context(format!("cannot reach the daemon at {endpoint}")))?;
+        let status = connection.status()?;
+        self.connection = Some((lock.clone(), connection));
+        Ok(status)
     }
-    Ok(restart_required)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawStatus {
-    home: Option<PathBuf>,
-    listen: Option<String>,
-    configured_listen: Option<String>,
-    local_daemon: String,
-    log_path: Option<PathBuf>,
-    relay: Option<RawRelay>,
-}
-
-#[derive(Deserialize)]
-struct RawRelay {
-    enabled: bool,
-}
-
-#[derive(Deserialize)]
-struct RawConfigValue {
-    value: Option<bool>,
-}
-
-#[derive(Deserialize)]
-struct RawConfig {
-    value: serde_json::Value,
-}
-
-/// The daemon's whole persisted config (`{}` if it has none yet).
-pub fn fetch_config(cli: &Cli) -> anyhow::Result<serde_json::Value> {
-    Ok(cli
-        .json::<RawConfig>(&["daemon", "config", "get", "--json"])?
-        .value)
-}
-
-pub fn fetch(cli: &Cli) -> Snapshot {
-    match cli.json::<RawStatus>(&["daemon", "status", "--json"]) {
-        Ok(raw) => from_raw(cli, raw),
-        Err(e) => Snapshot::unavailable(format!("{e:#}")),
-    }
-}
-
-fn parse_state(state: &str) -> Option<Status> {
-    match state {
-        "running" => Some(Status::Running),
-        "not_ready" => Some(Status::Starting),
-        "stopped" => Some(Status::Stopped),
-        _ => None,
-    }
-}
-
-fn from_raw(cli: &Cli, raw: RawStatus) -> Snapshot {
-    // An unrecognised state must not read as "stopped": that would trigger an auto-start.
-    let Some(status) = parse_state(&raw.local_daemon) else {
-        return Snapshot::unavailable(format!(
-            "unrecognised daemon state \"{}\" from paseo",
-            raw.local_daemon
-        ));
-    };
-    // A live daemon reports its effective relay state; otherwise ask the config.
-    let relay_enabled = raw
-        .relay
-        .map_or_else(|| config_flag(cli, "daemon.relay.enabled"), |r| r.enabled);
-    Snapshot {
-        status,
-        listen: raw.listen,
-        configured_listen: raw.configured_listen,
-        relay_enabled,
-        web_ui_enabled: config_flag(cli, "features.webUi.enabled"),
-        home: raw.home,
-        log_path: raw.log_path,
-        error: None,
-    }
-}
-
-/// Unset or unreadable flags count as disabled, matching paseo's defaults.
-fn config_flag(cli: &Cli, path: &str) -> bool {
-    cli.json::<RawConfigValue>(&["daemon", "config", "get", path])
-        .ok()
-        .and_then(|v| v.value)
-        .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{config::Settings, home::tests::write_lock, rpc::mock};
+    use serde_json::json;
+    use std::{fs, path::Path, sync::atomic::Ordering};
 
-    fn running_on(listen: &str, web_ui: bool) -> Snapshot {
-        Snapshot {
-            status: Status::Running,
-            listen: Some(listen.into()),
-            web_ui_enabled: web_ui,
-            ..Snapshot::unavailable(String::new())
+    fn observer(home: &Path) -> Observer {
+        Observer::new(
+            Cli::new(&Settings {
+                cli_path: Some("/bin/sh".into()),
+                home: Some(home.into()),
+                ..Settings::default()
+            })
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn lifecycle_follows_the_lock_and_relay_the_live_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut observer = observer(home);
+        let state = |snapshot: Snapshot| snapshot.known().unwrap().state.clone();
+        assert_eq!(state(observer.observe()), State::Stopped);
+
+        write_lock(home, None);
+        assert_eq!(state(observer.observe()), State::Starting);
+
+        let daemon = mock::spawn(
+            json!({ "daemonStatusRpc": true }),
+            json!({ "enabled": true }),
+        );
+        write_lock(home, Some(&daemon.listen));
+        for _ in 0..3 {
+            assert_eq!(
+                state(observer.observe()),
+                State::Running {
+                    endpoint: Endpoint::parse(&daemon.listen).unwrap(),
+                    relay_enabled: true
+                }
+            );
+        }
+        assert_eq!(daemon.connections.load(Ordering::SeqCst), 1, "kept open");
+
+        fs::remove_file(home.join(crate::home::LOCK)).unwrap();
+        assert_eq!(state(observer.observe()), State::Stopped);
+        assert!(observer.connection.is_none(), "closed once stopped");
+    }
+
+    #[test]
+    fn anything_unreadable_is_unavailable_never_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::write(home.join(crate::home::CONFIG), "{ broken").unwrap();
+        assert!(
+            matches!(observer(home).observe(), Snapshot::Unavailable(e) if e.contains("invalid config"))
+        );
+
+        fs::remove_file(home.join(crate::home::CONFIG)).unwrap();
+        write_lock(home, Some("127.0.0.1:1"));
+        assert!(
+            matches!(observer(home).observe(), Snapshot::Unavailable(e) if e.contains("cannot reach"))
+        );
+
+        let daemon = mock::spawn(json!({}), json!(null));
+        write_lock(home, Some(&daemon.listen));
+        assert!(
+            matches!(observer(home).observe(), Snapshot::Unavailable(e) if e.contains("status RPC"))
+        );
+
+        let missing_cli = Cli::new(&Settings {
+            cli_path: Some("/nonexistent/paseo".into()),
+            home: Some(home.into()),
+            ..Settings::default()
+        })
+        .unwrap();
+        assert!(
+            matches!(Observer::new(missing_cli).observe(), Snapshot::Unavailable(e) if e.contains("not found"))
+        );
+    }
+
+    fn known(state: State, web_ui_enabled: bool) -> Daemon {
+        Daemon {
+            config: Config {
+                listen: "127.0.0.1:6767".into(),
+                relay_enabled: true,
+                web_ui_enabled,
+                log_path: "/tmp/daemon.log".into(),
+            },
+            state,
         }
     }
 
     #[test]
-    fn web_ui_url_rewrites_wildcard_hosts() {
+    fn web_ui_needs_a_running_daemon_with_the_feature_on_tcp() {
+        let running = |listen: &str| State::Running {
+            endpoint: Endpoint::parse(listen).unwrap(),
+            relay_enabled: false,
+        };
         assert_eq!(
-            running_on("127.0.0.1:6767", true).web_ui_url().as_deref(),
-            Some("http://127.0.0.1:6767")
-        );
-        assert_eq!(
-            running_on("0.0.0.0:80", true).web_ui_url().as_deref(),
+            known(running("0.0.0.0:80"), true).web_ui_url().as_deref(),
             Some("http://127.0.0.1:80")
         );
-        assert_eq!(
-            running_on("::1:6767", true).web_ui_url().as_deref(),
-            Some("http://[::1]:6767")
-        );
+        assert_eq!(known(running("127.0.0.1:1"), false).web_ui_url(), None);
+        assert_eq!(known(running("/run/paseo.sock"), true).web_ui_url(), None);
+        assert_eq!(known(State::Stopped, true).web_ui_url(), None);
     }
 
     #[test]
-    fn a_failed_edit_rolls_back_the_earlier_ones() {
-        let set = |path, value: &str| Edit::Set {
-            path,
-            value: value.into(),
-            literal: true,
+    fn relay_is_live_while_running_and_configured_otherwise() {
+        assert!(known(State::Stopped, false).relay_enabled());
+        let running = State::Running {
+            endpoint: Endpoint::Unix("/run/paseo.sock".into()),
+            relay_enabled: false,
         };
-        let edits = [set("a", "new"), set("b", "new"), set("c", "new")];
-        let undo = [set("a", "old"), set("b", "old"), set("c", "old")];
-        let mut log = Vec::new();
-        let result = apply_with_rollback(&edits, &undo, |edit| {
-            let Edit::Set { path, value, .. } = edit else {
-                unreachable!()
-            };
-            log.push(format!("{path}={value}"));
-            if *path == "b" && value == "new" {
-                anyhow::bail!("rejected")
-            }
-            Ok(vec![])
-        });
-        let message = format!("{:#}", result.unwrap_err());
-        assert!(message.contains("rejected") && message.contains("nothing was changed"));
-        assert_eq!(log, ["a=new", "b=new", "a=old"]);
-    }
-
-    #[test]
-    fn restart_paths_are_collected_once() {
-        let edit = Edit::Unset { path: "x" };
-        let paths = apply_with_rollback(&[edit.clone(), edit], &[], |_| Ok(vec!["p".into()]));
-        assert_eq!(paths.unwrap(), ["p"]);
-    }
-
-    #[test]
-    fn only_known_states_are_understood() {
-        assert_eq!(parse_state("stopped"), Some(Status::Stopped));
-        assert_eq!(parse_state("not_ready"), Some(Status::Starting));
-        assert_eq!(parse_state("zombie"), None);
-    }
-
-    #[test]
-    fn web_ui_url_requires_feature_and_tcp_address() {
-        assert_eq!(running_on("127.0.0.1:6767", false).web_ui_url(), None);
-        assert_eq!(running_on("/run/paseo.sock", true).web_ui_url(), None);
+        assert!(!known(running, false).relay_enabled());
     }
 }
 
@@ -297,51 +295,47 @@ mod tests {
 mod interop {
     use super::*;
     use crate::config::Settings;
+    use std::time::{Duration, Instant};
 
-    /// Needs a running daemon on a scratch home:
-    /// `PASEO_TRAY_TEST_HOME=/tmp/scratch cargo test -- --ignored daemon::interop`
+    /// Needs a scratch home (daemon running or not):
+    /// `PASEO_TRAY_TEST_HOME=/tmp/scratch cargo test --release -- --ignored --nocapture daemon::interop`
     #[test]
     #[ignore]
-    fn relay_applies_live_but_address_and_webui_need_a_restart() {
-        use crate::daemon_config::{edits, read};
+    fn observes_a_real_daemon_quickly() {
         let home = std::env::var("PASEO_TRAY_TEST_HOME").expect("PASEO_TRAY_TEST_HOME");
         let cli = Cli::new(&Settings {
             home: Some(home.into()),
             ..Settings::default()
-        });
-        let apply = |cli: &Cli, edits: &[Edit]| apply_edits(cli, edits, &[]);
-        let before = read(&fetch_config(&cli).unwrap());
-        let change = |paths: &[(&str, &str)]| {
-            let mut to = before.clone();
-            for (path, text) in paths {
-                let i = crate::daemon_config::FIELDS
-                    .iter()
-                    .position(|f| f.path == *path)
-                    .unwrap();
-                to[i] = text.to_string();
-            }
-            edits(&before, &to).unwrap()
-        };
-        let relay_on = if before[1] == "true" { "false" } else { "true" };
-        assert_eq!(
-            apply(&cli, &change(&[("daemon.relay.enabled", relay_on)])).unwrap(),
-            Vec::<String>::new()
-        );
-        let restart = apply(
-            &cli,
-            &change(&[
-                ("features.webUi.enabled", "true"),
-                ("daemon.listen", "127.0.0.1:6797"),
-            ]),
-        )
+        })
         .unwrap();
-        assert!(
-            restart.contains(&"daemon.listen".to_string()),
-            "{restart:?}"
+        // utime + stime of this process, in clock ticks (10 ms).
+        let cpu_ticks = || {
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            // Fields after the command name start at field 3 (state); utime is field 14.
+            let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
+            fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+        };
+        let mut observer = Observer::new(cli);
+        let start = Instant::now();
+        let first = observer.observe();
+        println!("first observation ({:?}): {first:?}", start.elapsed());
+        assert!(matches!(first, Snapshot::Known(_)), "{first:?}");
+        let ticks = cpu_ticks();
+        let mut times: Vec<Duration> = (0..1000)
+            .map(|_| {
+                let start = Instant::now();
+                assert_eq!(observer.observe(), first);
+                start.elapsed()
+            })
+            .collect();
+        let cpu_per_poll_ms = (cpu_ticks() - ticks) as f64 * 10.0 / times.len() as f64;
+        times.sort();
+        println!(
+            "steady state over {} polls: median {:?}, p99 {:?}, max {:?}, tray CPU {cpu_per_poll_ms:.3} ms/poll",
+            times.len(),
+            times[times.len() / 2],
+            times[times.len() * 99 / 100],
+            times[times.len() - 1]
         );
-        // put it back
-        let now = read(&fetch_config(&cli).unwrap());
-        apply(&cli, &edits(&now, &before).unwrap()).unwrap();
-        assert_eq!(read(&fetch_config(&cli).unwrap()), before);
     }
 }

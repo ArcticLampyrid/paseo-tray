@@ -7,8 +7,8 @@ use crate::{
     app::send,
     cli::Cli,
     config::Settings,
-    daemon,
     daemon_config::{self, Field, Form, Group, Kind, FIELDS},
+    home,
     pairing::{self, Offer},
     password,
     state::Event,
@@ -173,18 +173,13 @@ pub fn open_daemon(cli: Cli, enable_web_ui: bool, daemon_running: bool) -> Resul
     dialog.on_restart_daemon(|| {
         let _ = send(Event::Chose(Action::Restart));
     });
+    let form = home::read_config(cli.home()).map(|config| daemon_config::read(&config));
+    load_daemon(&dialog, form, cli, enable_web_ui, daemon_running);
     dialog.show()?;
-    let weak = dialog.as_weak();
-    thread::spawn(move || {
-        let result = daemon::fetch_config(&cli).map(|config| daemon_config::read(&config));
-        let _ = weak.upgrade_in_event_loop(move |dialog| {
-            load_daemon(&dialog, result, cli, enable_web_ui, daemon_running)
-        });
-    });
     Ok(dialog)
 }
 
-/// Fills the form once the config has been read and wires the callbacks that need it.
+/// Fills the form from the config as read and wires the callbacks that need it.
 fn load_daemon(
     dialog: &DaemonDialog,
     result: Result<Form>,
@@ -258,7 +253,7 @@ fn load_daemon(
         dialog.set_message(SharedString::new());
         let (cli, weak) = (cli.clone(), weak.clone());
         thread::spawn(move || {
-            let result = daemon::apply_edits(&cli, &edits, &undo);
+            let result = daemon_config::apply(&cli, &edits, &undo);
             let _ = weak.upgrade_in_event_loop(move |dialog| {
                 finish_daemon(&dialog, result, daemon_running)
             });

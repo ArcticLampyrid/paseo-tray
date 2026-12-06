@@ -6,17 +6,21 @@ use crate::{
     actions::{self, Dialog},
     autostart,
     cli::Cli,
-    config, daemon, dialogs,
+    config,
+    daemon::{self, Observer},
+    dialogs,
     icon::{self, Tone},
-    password,
     state::{update, AppState, Effect, Event},
     view::{self, View},
+    watch::Watcher,
     DaemonDialog, PairDialog, PasswordDialog, SettingsDialog, Tray,
 };
 use anyhow::{Context, Result};
+use slint::Image;
 use std::{
     cell::RefCell,
-    sync::mpsc::{self, RecvTimeoutError, Sender},
+    collections::HashMap,
+    sync::mpsc::{self, Sender},
     thread,
     time::Duration,
 };
@@ -52,14 +56,19 @@ struct Dialogs {
 
 struct App {
     state: AppState,
+    /// The paseo program and daemon home for the current settings.
+    cli: Cli,
     tray: Tray,
-    drawn_tone: Option<Tone>,
+    /// What the tray currently shows, so only changed properties are converted and set.
+    rendered: Option<View>,
+    icons: HashMap<Tone, Image>,
     poller: Sender<PollMsg>,
     dialogs: Dialogs,
 }
 
 pub fn run() -> Result<()> {
     let settings = config::load();
+    let cli = Cli::new(&settings)?;
     let state = AppState::new(settings, autostart::is_enabled());
 
     let tray = Tray::new()?;
@@ -72,15 +81,17 @@ pub fn run() -> Result<()> {
         let _ = send(Event::TrayClicked);
     });
     let poller = spawn_poller(
-        Cli::new(&state.settings),
+        cli.clone(),
         state.settings.poll_interval(),
         state.generation,
     );
 
     let mut app = App {
         state,
+        cli,
         tray,
-        drawn_tone: None,
+        rendered: None,
+        icons: HashMap::new(),
         poller,
         dialogs: Dialogs::default(),
     };
@@ -113,7 +124,7 @@ impl App {
     fn run(&mut self, effect: Effect) {
         match effect {
             Effect::Spawn(action) => {
-                let cli = Cli::new(&self.state.settings);
+                let cli = self.cli.clone();
                 let snapshot = self.state.snapshot.clone();
                 thread::spawn(move || {
                     let error = actions::execute(action, &cli, snapshot.as_ref())
@@ -130,13 +141,16 @@ impl App {
             Effect::Poll => {
                 let _ = self.poller.send(PollMsg::Now);
             }
-            Effect::Reconfigure(settings, generation) => {
-                let _ = self.poller.send(PollMsg::Reconfigure(
-                    Cli::new(&settings),
-                    settings.poll_interval(),
-                    generation,
-                ));
-            }
+            Effect::Reconfigure(settings, generation) => match Cli::new(&settings) {
+                Ok(cli) => {
+                    self.cli = cli.clone();
+                    let interval = settings.poll_interval();
+                    let _ = self
+                        .poller
+                        .send(PollMsg::Reconfigure(cli, interval, generation));
+                }
+                Err(e) => fail(format!("cannot apply settings: {e:#}")),
+            },
             Effect::Persist(settings) => {
                 if let Err(e) = config::save(&settings) {
                     fail(format!("cannot save settings: {e:#}"));
@@ -156,19 +170,17 @@ impl App {
     }
 
     fn open(&mut self, dialog: Dialog) -> Result<()> {
-        let cli = Cli::new(&self.state.settings);
+        let cli = self.cli.clone();
+        let running = self.state.observed() == Some(daemon::Status::Running);
         match dialog {
             Dialog::Password => {
-                let running = self.state.observed() == Some(daemon::Status::Running);
-                let reported = self.state.snapshot.as_ref().and_then(|s| s.home.clone());
-                let home = password::resolve_home(reported, self.state.settings.home.clone())
-                    .context("cannot determine the daemon home")?;
+                let home = cli.home().to_path_buf();
                 self.dialogs.password = Some(dialogs::open_password(home, running)?);
             }
             Dialog::Daemon { enable_web_ui } => {
-                let snapshot = self.state.snapshot.as_ref().filter(|s| s.is_known());
-                let snapshot = snapshot.context("the daemon's configuration is not available")?;
-                let running = snapshot.status == daemon::Status::Running;
+                (self.state.snapshot.as_ref())
+                    .and_then(daemon::Snapshot::known)
+                    .context("the daemon's configuration is not available")?;
                 self.dialogs.daemon = Some(dialogs::open_daemon(cli, enable_web_ui, running)?);
             }
             Dialog::Pair => self.dialogs.pair = Some(dialogs::open_pair(cli)?),
@@ -182,38 +194,38 @@ impl App {
     }
 
     fn render(&mut self) {
-        let View {
-            status_line,
-            address_line,
-            relay_line,
-            error_line,
-            daemon_up,
-            can_control,
-            live,
-            web_ui,
-            daemon_known,
-            has_log,
-            quit_stops_daemon,
-            tone,
-            tooltip,
-        } = view::view(&self.state);
+        let new = view::view(&self.state);
+        let old = self.rendered.as_ref();
         let tray = &self.tray;
-        tray.set_status_line(status_line.into());
-        tray.set_address_line(address_line.into());
-        tray.set_relay_line(relay_line.into());
-        tray.set_error_line(error_line.into());
-        tray.set_daemon_up(daemon_up);
-        tray.set_can_control(can_control);
-        tray.set_live(live);
-        tray.set_web_ui(web_ui);
-        tray.set_daemon_known(daemon_known);
-        tray.set_has_log(has_log);
-        tray.set_quit_stops_daemon(quit_stops_daemon);
-        tray.set_status_tooltip(tooltip.into());
-        if self.drawn_tone != Some(tone) {
-            tray.set_status_icon(icon::render(tone));
-            self.drawn_tone = Some(tone);
+        macro_rules! sync {
+            ($($field:ident => $setter:ident),* $(,)?) => {$(
+                if old.is_none_or(|old| old.$field != new.$field) {
+                    tray.$setter(new.$field.clone().into());
+                }
+            )*};
         }
+        sync!(
+            status_line => set_status_line,
+            address_line => set_address_line,
+            relay_line => set_relay_line,
+            error_line => set_error_line,
+            daemon_up => set_daemon_up,
+            can_control => set_can_control,
+            live => set_live,
+            web_ui => set_web_ui,
+            web_ui_open => set_web_ui_open,
+            daemon_known => set_daemon_known,
+            quit_stops_daemon => set_quit_stops_daemon,
+            tooltip => set_status_tooltip,
+        );
+        if old.is_none_or(|old| old.tone != new.tone) {
+            let icon = self
+                .icons
+                .entry(new.tone)
+                .or_insert_with(|| icon::render(new.tone));
+            tray.set_status_icon(icon.clone());
+        }
+        self.rendered = Some(new);
     }
 }
 
@@ -223,31 +235,39 @@ fn fail(message: String) {
     let _ = send(Event::Failed(message));
 }
 
-/// Polls on an interval; `PollMsg::Now` polls immediately, `Reconfigure` swaps CLI,
-/// interval and the generation that tags each poll.
+/// Polls on an interval and whenever the watcher sees the daemon's files change.
+/// `PollMsg::Now` polls immediately; `Reconfigure` swaps the target, interval and the
+/// generation that tags each poll.
 fn spawn_poller(mut cli: Cli, mut interval: Duration, mut generation: u64) -> Sender<PollMsg> {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || loop {
-        let snapshot = daemon::fetch(&cli);
-        if send(Event::Polled {
-            snapshot,
-            generation,
-        })
-        .is_err()
-        {
-            break;
-        }
-        match rx.recv_timeout(interval) {
-            Err(RecvTimeoutError::Disconnected) => break,
-            Ok(PollMsg::Reconfigure(new_cli, new_interval, new_generation)) => {
-                (cli, interval, generation) = (new_cli, new_interval, new_generation)
+    let wake = tx.clone();
+    thread::spawn(move || {
+        let mut observer = Observer::new(cli.clone());
+        let mut watcher: Option<Watcher> = None;
+        loop {
+            // The home may not exist yet, or may have been removed: until it can be watched,
+            // the interval alone drives polling.
+            if !watcher.as_ref().is_some_and(Watcher::is_running) {
+                let wake = wake.clone();
+                watcher = Watcher::spawn(cli.home(), move || wake.send(PollMsg::Now).is_ok()).ok();
             }
-            Ok(PollMsg::Now) | Err(RecvTimeoutError::Timeout) => {}
-        }
-        // Coalesce queued requests so a burst causes one extra poll, not many.
-        while let Ok(msg) = rx.try_recv() {
-            if let PollMsg::Reconfigure(new_cli, new_interval, new_generation) = msg {
-                (cli, interval, generation) = (new_cli, new_interval, new_generation);
+            let snapshot = observer.observe();
+            if send(Event::Polled {
+                snapshot,
+                generation,
+            })
+            .is_err()
+            {
+                break;
+            }
+            // Coalesce queued requests so a burst causes one extra poll, not many.
+            let first = rx.recv_timeout(interval);
+            for msg in first.into_iter().chain(rx.try_iter()) {
+                if let PollMsg::Reconfigure(new_cli, new_interval, new_generation) = msg {
+                    (cli, interval, generation) = (new_cli, new_interval, new_generation);
+                    observer = Observer::new(cli.clone());
+                    watcher = None;
+                }
             }
         }
     });

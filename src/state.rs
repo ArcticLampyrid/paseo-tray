@@ -4,7 +4,7 @@
 use crate::{
     actions::{Action, Dialog},
     config::Settings,
-    daemon::{Snapshot, Status},
+    daemon::{Daemon, Snapshot, State, Status},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,12 +40,12 @@ impl AppState {
     /// Status for display: a running command overrides what was last observed.
     pub fn status(&self) -> Status {
         self.busy
-            .or_else(|| self.snapshot.as_ref().map(|s| s.status))
+            .or_else(|| self.observed())
             .unwrap_or(Status::Checking)
     }
 
     pub fn observed(&self) -> Option<Status> {
-        self.snapshot.as_ref().map(|s| s.status)
+        self.snapshot.as_ref().map(Snapshot::status)
     }
 }
 
@@ -109,16 +109,17 @@ pub fn update(state: &AppState, event: Event) -> (AppState, Vec<Effect>) {
         Event::Polled { .. } => {}
         Event::Chose(action) => choose(&mut next, &mut effects, action),
         Event::Finished { action, error } => {
+            next.last_error = error;
+            // Only daemon commands change what there is to observe.
             if action.busy_status().is_some() {
                 next.busy = None;
-            }
-            next.last_error = error;
-            if next.quitting && action.busy_status().is_some() {
-                // The command that delayed shutdown is done; stop the daemon unless that
-                // was the stop itself (a failed stop must not keep the tray alive).
-                stop_and_exit(&mut next, &mut effects, action);
-            } else {
-                effects.push(Effect::Poll);
+                if next.quitting {
+                    // The command that delayed shutdown is done; stop the daemon unless that
+                    // was the stop itself (a failed stop must not keep the tray alive).
+                    stop_and_exit(&mut next, &mut effects, action);
+                } else {
+                    effects.push(Effect::Poll);
+                }
             }
         }
         Event::SettingsSaved {
@@ -156,12 +157,14 @@ pub fn update(state: &AppState, event: Event) -> (AppState, Vec<Effect>) {
 
 /// What a left-click on the tray icon does: the most useful next step for the daemon's state.
 pub fn primary_action(state: &AppState) -> Option<Action> {
-    let snapshot = state.snapshot.as_ref().filter(|_| state.busy.is_none())?;
-    match snapshot.status {
-        Status::Running if snapshot.web_ui_enabled => Some(Action::OpenWebUi),
-        Status::Stopped => Some(Action::Start),
-        Status::Unavailable => Some(Action::OpenSettings),
-        _ => None,
+    match state.snapshot.as_ref().filter(|_| state.busy.is_none())? {
+        Snapshot::Known(daemon) if daemon.web_ui_url().is_some() => Some(Action::OpenWebUi),
+        Snapshot::Known(Daemon {
+            state: State::Stopped,
+            ..
+        }) => Some(Action::Start),
+        Snapshot::Unavailable(_) => Some(Action::OpenSettings),
+        Snapshot::Known(_) => None,
     }
 }
 
@@ -216,17 +219,30 @@ fn stop_and_exit(next: &mut AppState, effects: &mut Vec<Effect>, after: Action) 
 mod tests {
     use super::*;
 
+    fn known(status: Status, web_ui_enabled: bool) -> Snapshot {
+        let state = match status {
+            Status::Running => State::Running {
+                endpoint: crate::rpc::Endpoint::parse("127.0.0.1:6767").unwrap(),
+                relay_enabled: false,
+            },
+            Status::Starting => State::Starting,
+            Status::Stopped => State::Stopped,
+            Status::Unavailable => return Snapshot::Unavailable("broken".into()),
+            _ => unreachable!("not observable"),
+        };
+        Snapshot::Known(Daemon {
+            config: crate::home::Config {
+                listen: "127.0.0.1:6767".into(),
+                relay_enabled: false,
+                web_ui_enabled,
+                log_path: "/tmp/daemon.log".into(),
+            },
+            state,
+        })
+    }
+
     fn snapshot(status: Status) -> Snapshot {
-        Snapshot {
-            status,
-            listen: None,
-            configured_listen: None,
-            relay_enabled: false,
-            web_ui_enabled: false,
-            home: None,
-            log_path: None,
-            error: None,
-        }
+        known(status, false)
     }
 
     fn polled(status: Status) -> Event {
@@ -330,10 +346,7 @@ mod tests {
 
     fn with_status(status: Status, web_ui_enabled: bool) -> AppState {
         let mut state = state(Settings::default());
-        state.snapshot = Some(Snapshot {
-            web_ui_enabled,
-            ..snapshot(status)
-        });
+        state.snapshot = Some(known(status, web_ui_enabled));
         state
     }
 
@@ -460,6 +473,42 @@ mod tests {
             generation: 1,
         };
         assert!(update(&s, fresh).0.snapshot.is_some());
+    }
+
+    #[test]
+    fn only_daemon_commands_trigger_a_poll_when_finished() {
+        let finished = |action| {
+            update(
+                &with_status(Status::Running, true),
+                Event::Finished {
+                    action,
+                    error: None,
+                },
+            )
+            .1
+        };
+        for action in [Action::OpenWebUi, Action::OpenDaemonConfig, Action::OpenLog] {
+            assert!(finished(action).is_empty(), "{action:?} changes nothing");
+        }
+        for action in [Action::Start, Action::Stop, Action::Restart, Action::Reload] {
+            assert_eq!(finished(action), [Effect::Poll], "{action:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_only_action_finishing_does_not_end_a_pending_quit() {
+        let (s, _) = update(&state(Settings::default()), polled(Status::Running));
+        let (s, _) = update(&s, Event::Chose(Action::Restart));
+        let (s, _) = update(&s, Event::Chose(Action::Quit));
+        let (s, fx) = update(
+            &s,
+            Event::Finished {
+                action: Action::OpenLog,
+                error: None,
+            },
+        );
+        assert!(fx.is_empty());
+        assert_eq!(s.busy, Some(Status::Restarting));
     }
 
     #[test]

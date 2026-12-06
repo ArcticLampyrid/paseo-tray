@@ -2,39 +2,22 @@
 //! paseo's own scheme (bcrypt, cost 12, plain password; stored at
 //! `daemon.auth.password`). The daemon must be restarted to pick it up.
 
-use crate::fsutil;
+use crate::{fsutil, home};
 use anyhow::{Context, Result};
-use serde_json::{json, Map, Value};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use serde_json::{Map, Value};
+use std::path::Path;
 
 const BCRYPT_COST: u32 = 12;
 /// bcrypt ignores input past this many bytes.
 pub const MAX_PASSWORD_BYTES: usize = 72;
 
-/// Where the daemon's home is: what paseo reports, else the configured `--home`, else `~/.paseo`.
-pub fn resolve_home(reported: Option<PathBuf>, configured: Option<PathBuf>) -> Option<PathBuf> {
-    reported
-        .or(configured)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".paseo")))
-}
-
 pub fn set_password(home: &Path, password: &str) -> Result<()> {
     // Hash first (it takes a few hundred ms): the read-modify-write below then only
     // spans microseconds, which keeps the window for racing a `paseo daemon config` edit tiny.
     let hash = bcrypt::hash(password, BCRYPT_COST).context("hashing the password")?;
-    let path = home.join("config.json");
-    let existing = match fs::read_to_string(&path) {
-        Ok(text) => {
-            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({ "version": 1 }),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
+    let existing = home::read_config(home)?;
     let contents = serde_json::to_string_pretty(&with_password_hash(existing, &hash))?;
-    fsutil::write_atomically(&path, &format!("{contents}\n"))
+    fsutil::write_atomically(&home.join(home::CONFIG), &format!("{contents}\n"))
 }
 
 /// Sets `daemon.auth.password`, leaving every other key untouched.
@@ -60,6 +43,8 @@ fn with_password_hash(mut config: Value, hash: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::fs;
 
     #[test]
     fn replaces_only_the_password_and_keeps_key_order() {
@@ -89,21 +74,20 @@ mod tests {
 
     #[test]
     fn writes_a_verifiable_hash_to_disk() {
-        let home = std::env::temp_dir().join(format!("paseo-tray-test-{}", std::process::id()));
-        fs::create_dir_all(&home).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
         fs::write(
             home.join("config.json"),
             r#"{"version":1,"daemon":{"listen":"127.0.0.1:1"}}"#,
         )
         .unwrap();
-        set_password(&home, "s3cret").unwrap();
+        set_password(home, "s3cret").unwrap();
         let config: Value =
             serde_json::from_str(&fs::read_to_string(home.join("config.json")).unwrap()).unwrap();
         let hash = config["daemon"]["auth"]["password"].as_str().unwrap();
         assert!(hash.starts_with("$2b$12$"), "{hash}");
         assert!(bcrypt::verify("s3cret", hash).unwrap());
         assert_eq!(config["daemon"]["listen"], "127.0.0.1:1");
-        fs::remove_dir_all(&home).unwrap();
     }
 }
 

@@ -3,9 +3,9 @@
 use crate::{
     cli::Cli,
     daemon::{Snapshot, Status},
+    home,
 };
-use anyhow::{anyhow, bail, Context, Result};
-use std::path::PathBuf;
+use anyhow::{bail, Context, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -63,7 +63,8 @@ impl Action {
         Self::ALL.into_iter().find(|a| a.id() == id)
     }
 
-    /// The transitional status shown while this action's command runs.
+    /// The transitional status shown while this action's command runs. Exactly the
+    /// actions that change the daemon have one.
     pub fn busy_status(self) -> Option<Status> {
         match self {
             Action::Start => Some(Status::Starting),
@@ -97,16 +98,20 @@ pub fn execute(action: Action, cli: &Cli, snapshot: Option<&Snapshot>) -> Result
         Action::Stop => cli.output(&["daemon", "stop"]).map(drop),
         Action::Restart => cli.output(&["daemon", "restart"]).map(drop),
         Action::Reload => cli.output(&["reload"]).map(drop),
-        Action::OpenWebUi => {
-            let url = snapshot
-                .and_then(Snapshot::web_ui_url)
-                .ok_or_else(|| anyhow!("the daemon is not serving a WebUI"))?;
-            open_detached(&url)
-        }
-        Action::OpenDaemonConfig => open_detached(&daemon_file(snapshot, |s| {
-            s.home.clone().map(|h| h.join("config.json"))
-        })?),
-        Action::OpenLog => open_detached(&daemon_file(snapshot, |s| s.log_path.clone())?),
+        Action::OpenWebUi => open_detached(
+            &snapshot
+                .and_then(Snapshot::known)
+                .and_then(|daemon| daemon.web_ui_url())
+                .context("the daemon is not serving a WebUI")?,
+        ),
+        Action::OpenDaemonConfig => open_detached(&cli.home().join(home::CONFIG)),
+        Action::OpenLog => open_detached(
+            &snapshot
+                .and_then(Snapshot::known)
+                .context("the daemon's config is not available")?
+                .config
+                .log_path,
+        ),
         Action::SetPassword
         | Action::Pair
         | Action::OpenSettings
@@ -116,15 +121,6 @@ pub fn execute(action: Action, cli: &Cli, snapshot: Option<&Snapshot>) -> Result
             bail!("{action:?} is handled by the app, not executed")
         }
     }
-}
-
-fn daemon_file(
-    snapshot: Option<&Snapshot>,
-    pick: impl Fn(&Snapshot) -> Option<PathBuf>,
-) -> Result<PathBuf> {
-    snapshot
-        .and_then(pick)
-        .context("daemon location unknown (is the paseo CLI available?)")
 }
 
 fn open_detached(target: &(impl AsRef<std::ffi::OsStr> + ?Sized)) -> Result<()> {

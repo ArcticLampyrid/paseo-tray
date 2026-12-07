@@ -127,7 +127,7 @@ impl Config {
             .listen
             .unwrap_or_else(|| "127.0.0.1:6767".into());
         // Upstream `getMainListenAddress`: a TCP list's first entry is the main address.
-        let main = if listen.starts_with('/') || listen.contains("://") {
+        let main = if Endpoint::is_socket(&listen) {
             listen
         } else {
             listen.split(',').next().unwrap_or_default().trim().into()

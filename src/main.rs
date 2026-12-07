@@ -11,6 +11,8 @@ mod home;
 mod icon;
 mod pairing;
 mod password;
+#[cfg(windows)]
+mod pipe;
 mod rpc;
 mod state;
 mod view;

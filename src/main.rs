@@ -1,3 +1,7 @@
+// Release builds are GUI programs on Windows, so no console window opens beside the tray;
+// debug builds keep one for diagnostics.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod actions;
 mod app;
 mod autostart;

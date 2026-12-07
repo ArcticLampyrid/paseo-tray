@@ -181,7 +181,8 @@ mod tests {
     fn observer(home: &Path) -> Observer {
         Observer::new(
             Cli::new(&Settings {
-                cli_path: Some("/bin/sh".into()),
+                // Any executable will do; nothing here runs it.
+                cli_path: Some(std::env::current_exe().unwrap()),
                 home: Some(home.into()),
                 ..Settings::default()
             })
@@ -308,12 +309,12 @@ mod interop {
             ..Settings::default()
         })
         .unwrap();
-        // utime + stime of this process, in clock ticks (10 ms).
+        // utime + stime of this process, in clock ticks (10 ms); Linux only.
         let cpu_ticks = || {
-            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
             // Fields after the command name start at field 3 (state); utime is field 14.
-            let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
-            fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+            let fields: Vec<&str> = stat[stat.rfind(')')? + 2..].split(' ').collect();
+            Some(fields[11].parse::<u64>().ok()? + fields[12].parse::<u64>().ok()?)
         };
         let mut observer = Observer::new(cli);
         let start = Instant::now();
@@ -328,10 +329,16 @@ mod interop {
                 start.elapsed()
             })
             .collect();
-        let cpu_per_poll_ms = (cpu_ticks() - ticks) as f64 * 10.0 / times.len() as f64;
+        let cpu = match (ticks, cpu_ticks()) {
+            (Some(before), Some(after)) => format!(
+                "{:.3} ms/poll",
+                (after - before) as f64 * 10.0 / times.len() as f64
+            ),
+            _ => "unmeasured".into(),
+        };
         times.sort();
         println!(
-            "steady state over {} polls: median {:?}, p99 {:?}, max {:?}, tray CPU {cpu_per_poll_ms:.3} ms/poll",
+            "steady state over {} polls: median {:?}, p99 {:?}, max {:?}, tray CPU {cpu}",
             times.len(),
             times[times.len() / 2],
             times[times.len() * 99 / 100],

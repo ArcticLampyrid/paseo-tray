@@ -8,16 +8,15 @@
 
 use crate::rpc::Endpoint;
 use anyhow::{ensure, Context, Result};
-use rustix::{io::Errno, process::Pid};
+use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use std::{
     fmt, fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
-    sync::OnceLock,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 pub const LOCK: &str = "paseo.pid";
@@ -144,7 +143,9 @@ impl Config {
 /// The instance lock a daemon supervisor holds while it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lock {
-    pub pid: Pid,
+    pub pid: u32,
+    /// An ISO 8601 UTC timestamp (`Date.toISOString`); kept verbatim, as it also identifies
+    /// the instance.
     pub started_at: String,
     /// `None` until the daemon has bound its listener.
     pub listen: Option<Endpoint>,
@@ -190,9 +191,9 @@ impl Lock {
             }
         };
         let lock = Lock {
-            pid: i32::try_from(raw.pid)
-                .ok()
-                .and_then(Pid::from_raw)
+            pid: Some(raw.pid)
+                // Never a real daemon's, and as signal targets 0 and negatives mean groups.
+                .filter(|&pid| pid > 0 && i32::try_from(pid).is_ok())
                 .with_context(|| format!("invalid pid in {}", path.display()))?,
             started_at: raw.started_at,
             listen: match raw.listen {
@@ -206,25 +207,125 @@ impl Lock {
         Ok(lock.owner_running()?.then_some(lock))
     }
 
-    /// Upstream `isPidLockOwnerRunning`: a lock from another boot is abandoned however alive
-    /// its pid looks. Locks without a boot id (written by older paseo) are judged by pid alone.
+    /// Upstream `isPidLockOwnerRunning` (`pid-lock.ts`): a lock written during another boot
+    /// is abandoned however alive its pid looks, since the pid may have been reused.
     fn owner_running(&self) -> Result<bool> {
-        static THIS_BOOT: OnceLock<Option<String>> = OnceLock::new();
-        let this_boot = THIS_BOOT.get_or_init(|| {
+        Ok(self.written_during_this_boot()
+            && process_alive(self.pid).context("checking whether the daemon process is alive")?)
+    }
+
+    /// Upstream `writtenDuringThisBoot`: boot ids where both sides have one (Linux), else
+    /// the lock's start time against the boot instant.
+    fn written_during_this_boot(&self) -> bool {
+        match (&self.boot_id, boot_id()) {
+            (Some(lock), Some(this)) if !lock.is_empty() => lock == this,
+            _ => !precedes_this_boot(&self.started_at, SystemTime::now(), uptime()),
+        }
+    }
+}
+
+/// This boot's id, as upstream `readBootId` reads it.
+#[cfg(target_os = "linux")]
+fn boot_id() -> Option<&'static str> {
+    static THIS_BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    THIS_BOOT
+        .get_or_init(|| {
             fs::read_to_string("/proc/sys/kernel/random/boot_id")
                 .ok()
                 .map(|id| id.trim().to_owned())
-        });
-        if let (Some(lock), Some(this)) = (&self.boot_id, this_boot) {
-            if lock != this {
-                return Ok(false);
-            }
+                .filter(|id| !id.is_empty())
+        })
+        .as_deref()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boot_id() -> Option<&'static str> {
+    None
+}
+
+/// Uptime has whole-second resolution on some platforms, so the derived boot instant is
+/// only that exact; upstream allows the same tolerance.
+const BOOT_INSTANT_TOLERANCE: Duration = Duration::from_secs(5);
+
+/// Upstream `precedesThisBoot`. An unparseable time or unknown uptime cannot prove it.
+fn precedes_this_boot(started_at: &str, now: SystemTime, uptime: Option<Duration>) -> bool {
+    let (Ok(stamped), Some(uptime)) = (DateTime::parse_from_rfc3339(started_at), uptime) else {
+        return false;
+    };
+    // Compared as `DateTime`, which spans dates `SystemTime` cannot hold on every
+    // platform (Windows' starts in 1601).
+    now.checked_sub(uptime + BOOT_INSTANT_TOLERANCE)
+        .is_some_and(|boot| stamped.to_utc() < DateTime::<Utc>::from(boot))
+}
+
+/// Time since boot, as Node's `os.uptime` reads it.
+#[cfg(target_os = "linux")]
+fn uptime() -> Option<Duration> {
+    let text = fs::read_to_string("/proc/uptime").ok()?;
+    Duration::try_from_secs_f64(text.split_whitespace().next()?.parse().ok()?).ok()
+}
+
+#[cfg(windows)]
+fn uptime() -> Option<Duration> {
+    // SAFETY: no arguments, no failure mode.
+    let millis = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    Some(Duration::from_millis(millis))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn uptime() -> Option<Duration> {
+    None
+}
+
+/// Upstream `isPidRunning` (`process.kill(pid, 0)`): a process we may not signal is alive.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> std::io::Result<bool> {
+    use rustix::{io::Errno, process::Pid};
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| std::io::Error::from(ErrorKind::InvalidInput))?;
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) | Err(Errno::PERM) => Ok(true),
+        Err(Errno::SRCH) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What libuv does for `process.kill(pid, 0)` on Windows: open the process and ask whether
+/// it has exited. A process we may not open (another user's, elevated) is alive.
+#[cfg(windows)]
+fn process_alive(pid: u32) -> std::io::Result<bool> {
+    use windows::{
+        core::{Error, Owned},
+        Win32::{
+            Foundation::{
+                ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+                WIN32_ERROR,
+            },
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        },
+    };
+    // SAFETY: a plain call.
+    let process = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        // SAFETY: a fresh handle, ours alone.
+        Ok(process) => unsafe { Owned::new(process) },
+        Err(error) => {
+            return match WIN32_ERROR::from_error(&error) {
+                // No such process.
+                Some(ERROR_INVALID_PARAMETER) => Ok(false),
+                Some(ERROR_ACCESS_DENIED) => Ok(true),
+                _ => Err(error.into()),
+            };
         }
-        match rustix::process::test_kill_process(self.pid) {
-            Ok(()) | Err(Errno::PERM) => Ok(true),
-            Err(Errno::SRCH) => Ok(false),
-            Err(e) => Err(e).context("checking whether the daemon process is alive"),
-        }
+    };
+    // An exited process stays openable while anyone holds a handle; it is signalled.
+    // SAFETY: a handle we own, open until the end of this function.
+    match unsafe { WaitForSingleObject(*process, 0) } {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_OBJECT_0 => Ok(false),
+        // Taken while `process` is still open, so closing it cannot overwrite the error.
+        _ => Err(Error::from_thread().into()),
     }
 }
 
@@ -269,7 +370,8 @@ pub mod tests {
     pub fn write_lock(home: &Path, listen: Option<&str>) {
         let lock = serde_json::json!({
             "pid": std::process::id(),
-            "startedAt": "2026-01-01T00:00:00.000Z",
+            "startedAt": chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "hostname": "test",
             "uid": 1000,
             "listen": listen,
@@ -279,17 +381,16 @@ pub mod tests {
 
     #[test]
     fn home_comes_from_the_setting_with_tilde_expanded() {
-        assert_eq!(
-            resolve(Some(Path::new("/srv/paseo"))).unwrap(),
-            Path::new("/srv/paseo")
-        );
+        // Rooted on the current drive on Windows.
+        let srv = std::path::absolute("/srv/paseo").unwrap();
+        assert_eq!(resolve(Some(Path::new("/srv/paseo"))).unwrap(), srv);
         assert_eq!(
             resolve(Some(Path::new("~/scratch"))).unwrap(),
             dirs::home_dir().unwrap().join("scratch")
         );
         assert_eq!(
             resolve(Some(Path::new("/srv/./missing/../paseo/"))).unwrap(),
-            Path::new("/srv/paseo"),
+            srv,
             "normalized without touching the filesystem"
         );
     }
@@ -323,7 +424,8 @@ pub mod tests {
         let config = Config::read(home).unwrap();
         assert_eq!(config.listen, "0.0.0.0:1");
         assert!(config.relay_enabled && config.web_ui_enabled);
-        assert_eq!(config.log_path, Path::new("/var/log/p.log"));
+        // As `path.resolve`: on Windows the path keeps the home's drive.
+        assert!(config.log_path.is_absolute() && config.log_path.ends_with("var/log/p.log"));
 
         write(r#"{"daemon":{"listen":"unix:///run/a,b.sock"},"log":{"file":{"path":"l.log"}}}"#);
         let config = Config::read(home).unwrap();
@@ -359,16 +461,18 @@ pub mod tests {
         fs::write(home.join(LOCK), dead).unwrap();
         assert_eq!(Lock::read_live(home).unwrap(), None, "dead pid");
 
-        let other_boot = format!(
-            r#"{{"pid":{},"startedAt":"x","hostname":"h","uid":1,"listen":null,"bootId":"another-boot"}}"#,
-            std::process::id()
-        );
-        fs::write(home.join(LOCK), other_boot).unwrap();
-        assert_eq!(
-            Lock::read_live(home).unwrap(),
-            None,
-            "written before a reboot"
-        );
+        if boot_id().is_some() {
+            let other_boot = format!(
+                r#"{{"pid":{},"startedAt":"x","hostname":"h","uid":1,"listen":null,"bootId":"another-boot"}}"#,
+                std::process::id()
+            );
+            fs::write(home.join(LOCK), other_boot).unwrap();
+            assert_eq!(
+                Lock::read_live(home).unwrap(),
+                None,
+                "written before a reboot"
+            );
+        }
 
         fs::write(
             home.join(LOCK),
@@ -381,6 +485,24 @@ pub mod tests {
         assert!(Lock::read_live(home).is_err(), "listen is required");
         fs::write(home.join(LOCK), "{garbage").unwrap();
         assert!(Lock::read_live(home).is_err(), "unrecognised lock");
+    }
+
+    #[test]
+    fn without_boot_ids_a_lock_older_than_the_boot_is_abandoned() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000); // 2027-01-15T08:00Z
+        let hour = Some(Duration::from_secs(3600));
+        assert!(precedes_this_boot("2027-01-15T06:59:00.000Z", now, hour));
+        assert!(!precedes_this_boot("2027-01-15T07:30:00.000Z", now, hour));
+        assert!(
+            !precedes_this_boot("2027-01-15T06:59:57.000Z", now, hour),
+            "within the tolerance"
+        );
+        assert!(
+            precedes_this_boot("1500-01-01T00:00:00.000Z", now, hour),
+            "before SystemTime's range on Windows"
+        );
+        assert!(!precedes_this_boot("x", now, hour), "unparseable");
+        assert!(!precedes_this_boot("2000-01-01T00:00:00.000Z", now, None));
     }
 
     #[test]

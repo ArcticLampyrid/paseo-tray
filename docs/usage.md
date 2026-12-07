@@ -48,8 +48,14 @@ right-click):
   - *Tray settings…*: see [configuration.md](configuration.md).
   - *Daemon settings…*: bind address, relay, WebUI and more (see below).
   - *View daemon log*.
-- **Quit**: stops the daemon first if the "stop daemon when the tray quits" setting is on.
-  SIGINT and SIGTERM do the same.
+- **Quit**: stops the daemon first if the "stop daemon when the tray quits" setting is on,
+  and lets a launch-at-login change still in progress (and any saved after it) finish;
+  daemon commands are ignored meanwhile. On Unix, SIGINT and SIGTERM do the same. On
+  Windows, logging off, restarting and shutting down do the same: Windows waits (showing
+  "Stopping the Paseo daemon…") while the daemon stops, for up to 20 seconds (the tray's
+  own limit; Windows may end hidden apps sooner, especially on shutdown), and lets you
+  end the session anyway. Ending the tray's process from Task Manager leaves the daemon
+  running.
 
 The most recent command failure appears as an `Error:` line at the top of the menu.
 

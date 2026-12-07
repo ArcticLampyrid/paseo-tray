@@ -3,8 +3,9 @@
 Use **Configuration → Settings…** in the tray menu. Changes apply immediately, without
 restarting the tray.
 
-Settings are stored in `~/.config/paseo-tray/config.toml` (on Linux; the platform's
-config directory elsewhere). You can edit the file by hand, but it is only read when the
+Settings are stored in `~/.config/paseo-tray/config.toml` on Linux and
+`%APPDATA%\paseo-tray\config.toml` on Windows (the platform's config directory
+elsewhere). You can edit the file by hand, but it is only read when the
 tray starts. Every key is optional.
 
 ```toml
@@ -13,6 +14,17 @@ home = "/home/me/.paseo"            # daemon home; omit for $PASEO_HOME, else ~/
 auto_start_daemon  = true           # start the daemon when the tray launches
 auto_stop_daemon   = true           # stop the daemon when the tray quits
 poll_interval_secs = 5              # safety-net re-check interval, at least 1
+```
+
+`cli_path` and `PATH` are searched as a shell would, so on Windows the `paseo.cmd` that
+npm installs is found as `paseo`.
+
+On Windows, write paths as TOML literal strings (single quotes), in which backslashes are
+not escapes:
+
+```toml
+cli_path = 'C:\Users\you\AppData\Roaming\npm\paseo.cmd'
+home = 'C:\Users\you\.paseo'
 ```
 
 The tray notices changes to the daemon's lock and config files immediately, so
@@ -30,6 +42,30 @@ millisecond and starts no processes.
 ## Launch at login
 
 A checkbox in the Settings window. It registers the tray's current executable with the OS
-(an XDG autostart entry on Linux, a LaunchAgent on macOS, a registry entry on Windows), so
-install the binary somewhere stable first. The OS registration is the only record of this
-setting; it is not stored in `config.toml`.
+(an XDG autostart entry on Linux, a LaunchAgent on macOS, a `paseo-tray` value under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows, never the machine-wide
+key), so install the binary somewhere stable first. On Windows a value disabled in Task
+Manager's Startup apps counts as off, and turning the setting on enables it again; any
+other mode removes the value, disabled or not, so that enabling it there later cannot
+start a second tray.
+
+On Windows a second checkbox, **Launch as administrator**, starts the tray (and so the
+daemon it starts) elevated. The `Run` key cannot do that, so this mode is a Task Scheduler
+task named `paseo-tray-<your SID>` instead (so each user of a shared machine has their
+own): started at your logon, in your session, with the highest rights you have, on battery
+too, with no time limit and at normal priority. Creating it needs administrator rights, so
+saving shows a UAC prompt unless the tray is already elevated; declining it keeps the
+previous mode. Turning it off deletes the task, which usually needs no prompt; where
+Windows refuses the delete, a UAC prompt follows. Only one of the two registrations exists
+at a time: a change that fails part-way is undone, putting back a `Run` value turned off
+in Task Manager as it was, and if undoing fails too, the error says so. Saves made while a change is still waiting (on a prompt, say) are applied in
+turn once it finishes, and the Settings window shows the latest one saved; quitting
+waits for them. The OS registration is the only record of this setting; it is not stored
+in `config.toml`. If it cannot be read, the tray takes it as unknown rather than off, so
+the next save is registered whatever it is.
+
+Security: in this mode the tray runs as administrator at every logon, and so does every
+`paseo` command it runs, which is the CLI configured in these settings (or the one found on
+`PATH`). Anyone who can replace that program, or the tray's executable, gets
+administrator rights at your next logon, so keep both where only administrators can
+write, such as under `Program Files`.

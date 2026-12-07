@@ -7,8 +7,19 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-CI (`.github/workflows/ci.yml`) runs the last three on every push. It installs the Slint
-backend's system libraries on Ubuntu; that package list has not been exercised yet.
+CI (`.github/workflows/ci.yml`) runs the last three on every push, on Ubuntu and Windows.
+It installs the Slint backend's system libraries on Ubuntu; that package list has not
+been exercised yet.
+
+Platform differences are kept behind small `cfg` functions (`home::process_alive`,
+`home::uptime`, the socket arms in `rpc.rs`, console hiding in `cli.rs`), Windows-only
+modules (`pipe.rs`, `session.rs`, the task half of `autostart.rs`) or a cross-platform
+crate (`notify`). Release builds use the Windows GUI subsystem, so they open no console;
+debug builds keep one for `eprintln!` diagnostics. Because release builds have no console,
+`ctrlc` never hears a Windows logoff or shutdown; `session.rs` keeps a hidden top-level
+window (not a message-only one, which broadcasts skip) that answers
+`WM_QUERYENDSESSION` and, on `WM_ENDSESSION`, quits the tray as its menu does and holds
+the session, with a shutdown block reason, until the event loop is done or 20 s pass.
 
 Requirements are the same as for installing: a Rust toolchain and a system tray. The UI is
 compiled from `ui/*.slint` by `build.rs`.
@@ -30,6 +41,11 @@ XDG_CONFIG_HOME=/tmp/cfg cargo run
 
 With the default settings it should start the daemon, and SIGTERM should stop it again and
 exit.
+
+On Windows the settings directory comes from the Known Folders API, not an environment
+variable, so `cargo run` always reads `%APPDATA%\paseo-tray\config.toml`. Write a scratch
+`home` there before running, or restrict yourself to the interop tests below, which take
+the home from `PASEO_TRAY_TEST_HOME`.
 
 ## Password interoperability test
 
@@ -62,6 +78,20 @@ restores the config afterwards:
 PASEO_TRAY_TEST_HOME=/tmp/paseo-scratch cargo test -- --ignored daemon_config::interop
 ```
 
+## Launch at login tests (Windows)
+
+An ignored test creates and deletes your real `paseo-tray-<SID>` scheduled task, directly
+and through `ShellExecuteExW` (which asks nothing when already elevated). Another writes
+and removes your real `paseo-tray` value under the HKCU `Run` key. Run the first from an
+elevated shell; run each only where you have no such registration yet:
+
+```sh
+PASEO_TRAY_TEST_SCHTASKS=1 cargo test -- --ignored autostart::admin
+PASEO_TRAY_TEST_RUN_KEY=1 cargo test -- --ignored autostart::user
+```
+
+The UAC prompt itself (an un-elevated tray creating the task) can only be checked by hand.
+
 ## Inspecting the tray without looking at it
 
 On Linux the Slint tray is a D-Bus StatusNotifierItem. Its menu, tooltip and icon can be
@@ -72,7 +102,16 @@ at `/StatusNotifierItem`). Menu items can be clicked by sending
 
 ## Known limits
 
-- Only Linux (KDE/Wayland) is primarily supported. Running on other platforms may encounter issues.
+- Linux (KDE/Wayland) is the primary platform. Windows passes the test suite and the
+  interop tests against a real daemon; its tray and dialogs have not been checked by hand.
+  Other platforms may encounter issues.
+- Windows logoff and shutdown handling is tested by sending the session messages to the
+  tray's window; a real logoff has not been automated. Windows ends every process in the
+  session at logoff anyway, so this only makes the daemon's stop graceful, and only if
+  it finishes in time.
+- On Windows, files the tray replaces (`fsutil`) take the directory's inherited ACL; an
+  ACL customised on the old file is not carried over (Unix keeps the old file's mode).
+- The CPU figure of the status interop test is only measured on Linux.
 - Dialog rendering has not been verified visually in automation. Their logic (validation,
   password hashing and writing, QR rendering, settings mapping) is covered by unit tests.
 - The settings file is read at startup; the Settings dialog applies changes live.

@@ -20,7 +20,7 @@ It works through the `paseo` command-line tool, which must be installed.
 ## Install
 
 You need a desktop with a system tray (on Linux, one that supports StatusNotifierItem,
-such as KDE Plasma or GNOME with the AppIndicator extension).
+such as KDE Plasma or GNOME with the AppIndicator extension). Windows works too.
 
 On Arch Linux, install [`paseo-tray-git`](https://aur.archlinux.org/packages/paseo-tray-git)
 from the AUR:

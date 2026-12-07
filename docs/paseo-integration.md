@@ -33,17 +33,47 @@ Each observation (`daemon::Observer::observe`) reads, in order:
    address). Missing means no daemon. The supervisor writes the file in place, so an empty
    or unparseable read is retried twice, 10 ms apart (upstream `readPidLock` retries too);
    still empty then means no daemon, still unparseable is an error. The owner is
-   live if the lock was written during this boot (its `bootId` matches
-   `/proc/sys/kernel/random/boot_id`; locks without one are judged by pid alone) and
-   `kill(pid, 0)` succeeds or fails with `EPERM`.
+   live (upstream `isPidLockOwnerRunning`) if the lock was written during this boot and
+   its pid is alive:
+   - *This boot*: where both the lock and the system have a boot id (Linux,
+     `/proc/sys/kernel/random/boot_id`), they must match. Otherwise (Windows, older
+     locks) `startedAt` must not precede the boot instant (now minus uptime, with 5 s
+     tolerance; upstream `precedesThisBoot`). An unparseable `startedAt` passes.
+   - *Alive*: on Unix `kill(pid, 0)` succeeds or fails with `EPERM`; on Windows, as libuv
+     does it, the process can be opened (or access is denied) and has not exited.
    - no live lock: **stopped**
    - live lock, `listen: null`: **starting** (`not_ready` in `paseo daemon status`)
    - live lock with `listen`: **running**, then step 4.
 4. **Local RPC** (`rpc::Connection`), only while running, for the live relay state:
    - Connect to the lock's `listen`, parsed once into `rpc::Endpoint`: `ws://<host:port>/ws`
      (wildcard hosts become the loopback of their family: `0.0.0.0` → `127.0.0.1`,
-     `::` → `::1`; every address a name resolves to is tried within the timeout), or the
-     unix socket for `/path` and `unix:///path`.
+     `::` → `::1`; every address a name resolves to is tried within the timeout, each with
+     an equal share of what is left, since Windows takes about 2 s to refuse a loopback
+     connection; a deadline used up, resolving included, is a timeout), or the socket
+     for `/path`, `~path` and `unix://path` (unix sockets, Unix only) and for
+     `pipe://path` and `\\.\pipe\name` (named pipes, Windows only; elsewhere a clear
+     error). Socket targets are recognised as upstream `parseSocketTarget` does and kept
+     as written, as the daemon binds them; an empty one (`unix://`, `pipe://`, `~`) is
+     unrecognised, as upstream's client refuses it, and so is a Windows drive path
+     (`C:\...`) rather than being read as `host:port` (upstream `parseListenString`).
+     A pipe target is validated once, when parsed, into a `PipeName`, the only form
+     `pipe.rs` accepts: it must name exactly one local pipe, so a name that is empty, `.`
+     or `..`, or contains `\`, `/` or NUL is unrecognised. The `\\.\pipe\` and
+     `\\?\pipe\` prefixes are matched in any case, as Win32 does (`\\.\PIPE\paseo`), and
+     kept as written.
+     Named pipes are shown by their full path (`pipe://\\.\pipe\name`), as upstream's CLI
+     shows them, even when the config gave only `pipe://name`.
+   - Connecting to a socket follows upstream's client (`ws` with `socketPath`): a unix
+     socket path starting with `~/` is under the user's home. A pipe path starting with
+     `\\.\pipe\` or `\\?\pipe\` is opened as written; upstream passes any other to Node
+     as is, which can neither bind nor reach it, so the tray puts a bare name in the
+     local pipe namespace (`\\.\pipe\name`) rather than open an ordinary file of that
+     name. Pipes are opened with identification-level impersonation only, so a daemon
+     cannot act as the tray (which may run elevated). std has no pipe timeouts, so
+     `pipe.rs` uses overlapped I/O: a busy pipe is waited for (`WaitNamedPipeW`) only
+     until the connect deadline, and each read or write that outlasts the timeout is
+     cancelled (`CancelIoEx`) and collected before it returns `TimedOut`. A closed
+     server end reads as the end of the stream.
    - Send `{"type":"hello","clientId":"paseo-tray-<pid>","clientType":"cli",
      "protocolVersion":1,"capabilities":{"explicit_event_subscriptions":true},
      "auth":{"kind":"localCredential","token":…}}`. The token is `<home>/local-credential`,
@@ -72,16 +102,27 @@ which also takes the lifecycle from the lock and the relay from `daemon.get_stat
 
 ## When status is read
 
-- **On change.** `watch::Watcher` puts one inotify watch on the home directory
-  (`CLOSE_WRITE`, `MOVED_TO`, `MOVED_FROM`, `DELETE`, and the directory's own removal).
-  Events for files other than `paseo.pid`, `config.json` and `local-credential` (the
-  daemon's log above all) are dropped by name. The first relevant event opens a 5 ms
-  window that folds the rest of the burst; then the three files' contents are compared
-  with what was last seen, and only a real change wakes the poller. This skips the
-  daemon's lock heartbeat, which reopens `paseo.pid` for writing every 30 s without
-  changing it (upstream `startPidLockHeartbeat`). Removing or moving the home wakes the
-  poller once and ends the watch. The watcher's stop pipe is close-on-exec, so `paseo`
-  children cannot inherit it.
+- **On change.** `watch::Watcher` puts one non-recursive watch on the home, which must
+  be a directory, through the `notify` crate (inotify on Linux, `ReadDirectoryChangesW`
+  on Windows). It asks only for what can change a file: on Linux close-after-write,
+  renames and deletions, as the earlier raw inotify mask did (opens and read-only closes
+  are left out, or reading the files would wake the check itself); on Windows, which
+  reports no closes, creations, modifications, renames and deletions. Events for files
+  other than `paseo.pid`, `config.json` and `local-credential` (the daemon's log above
+  all) are dropped in `notify`'s callback. The first relevant event opens a 5 ms window
+  that folds the rest of the burst; then the three files' contents are compared with
+  what was last seen, and only a real change wakes the poller. This skips the daemon's
+  lock heartbeat, which touches `paseo.pid` every 30 s without changing it (upstream
+  `startPidLockHeartbeat`).
+- **When the home goes.** If the home itself is removed or moved (even if a new
+  directory takes its place at once), the watcher reports an error, or it asks for a
+  rescan (events were lost, the home's own removal perhaps among them), the watch no
+  longer covers the home, or may not. It marks itself retired, wakes the poller once and
+  ends, and the poller re-arms it on the home as it now is. inotify reports the home's
+  own removal and move; `ReadDirectoryChangesW` reports its removal but not its move, so
+  on Windows the home's parent is watched too (non-recursively, keeping only events for
+  the home itself). A burst after which the home is no longer a directory counts the
+  same.
 - **On a timer.** Every `poll_interval_secs`, for what leaves no trace on disk (a daemon
   killed without removing its lock, a relay change applied live). While the home does not
   exist, the timer alone drives polling and the watcher is retried on each tick.
@@ -121,13 +162,13 @@ cannot be edited this way; that is why the password is written separately (see b
 
 The URL is built in `Daemon::web_ui_url` from the running daemon's `rpc::Endpoint` (the
 lock's `listen`, parsed once), and only with the WebUI feature enabled. The menu item is
-enabled from the same URL, so a daemon on a unix socket shows "Open WebUI" disabled.
+enabled from the same URL, so a daemon on a socket shows "Open WebUI" disabled.
 
 - A `host:port` address is split at the last `:`; brackets around an IPv6 host are
   removed when parsing and added back when printing.
 - Wildcard hosts become the loopback of their family (empty or `0.0.0.0` → `127.0.0.1`,
   `::` → `::1`), since a wildcard address cannot be browsed to.
-- A unix socket has no URL.
+- A unix socket or named pipe has no URL.
 - The scheme is always `http://`.
 
 Known gap: forms such as `[::ffff:0.0.0.0]` are not treated as wildcards.
@@ -146,7 +187,8 @@ tray (the CLI's own `qr` field is terminal art).
 - bcrypt, cost 12, over the plain password (no pre-hashing), stored at
   `daemon.auth.password` in `<home>/config.json` (read with `home::read_config`).
 - All other keys, and their order, are preserved. The file is written to a temporary file
-  and renamed; new files get mode `0600`.
+  and renamed; new files get mode `0600` on Unix (on Windows they inherit the home's
+  access control, which is private to the user under the profile directory).
 - bcrypt ignores input past 72 bytes, so longer passwords are rejected.
 - The daemon must be restarted to use the new password.
 
@@ -160,6 +202,7 @@ is not done through the CLI. The password is never logged.
 - Paseo has `PASEO_*` environment overrides (for example `PASEO_WEB_UI_ENABLED`) that the
   tray cannot see, so the WebUI display, and the relay display while stopped, reflect the
   persisted config. While running, the relay display is the daemon's own.
-- Observation is Linux-only (inotify, `/proc` boot id), matching the supported platform.
+- Observation works on Linux and Windows, over TCP, unix sockets (Unix) and named pipes
+  (Windows).
 - A daemon that needs a password but has no local credential for the tray shows as
   unavailable; the tray does not send `PASEO_PASSWORD`.

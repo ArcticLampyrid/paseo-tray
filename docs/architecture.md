@@ -23,15 +23,17 @@ without any UI or `paseo` process.
 | `daemon.rs`     | `Snapshot` (unavailable, or the config plus stopped/starting/running) and the `Observer` that produces one per poll, keeping its RPC connection between polls. |
 | `home.rs`       | Paseo's files in the home: resolution, `config.json`, the `paseo.pid` lock and its liveness, the local credential. Validates them once; the only reader of those files. |
 | `rpc.rs`        | `Endpoint` (a listen address made connectable) and the local WebSocket `Connection` (hello, `daemon.get_status`). |
-| `watch.rs`      | inotify watcher on the home that wakes the poller when the lock or config contents change. |
+| `pipe.rs`       | Windows only: a named pipe client with connect, read and write timeouts (overlapped I/O), for `rpc.rs`. |
+| `session.rs`    | Windows only: a hidden top-level window that turns logoff and shutdown into a graceful quit. |
+| `watch.rs`      | `notify` watcher on the home (and, on Windows, its parent, which alone sees the home renamed) that wakes the poller when the lock or config contents change. |
 | `daemon_config.rs` | The table of editable daemon settings, the pure form ⇄ edits logic, and saving edits through the CLI with rollback. Add a setting by adding a `FIELDS` row. |
-| `fsutil.rs`     | Atomic, owner-only file replacement used for every file the tray writes. |
+| `fsutil.rs`     | Atomic file replacement used for every file the tray writes: owner-only on Unix; on Windows the file inherits its directory's ACL. |
 | `actions.rs`    | The `Action` enum (also the menu-item id), `Dialog`, and `execute` for actions with side effects. |
 | `cli.rs`        | The only code that spawns `paseo`, used for commands only. Owns the program path and the resolved home. |
 | `password.rs`   | Hashes the daemon password and writes it into the daemon config. |
 | `pairing.rs`    | Fetches the pairing offer and renders its QR code. |
 | `config.rs`     | The tray's own settings file, the only persistent state the app owns. |
-| `autostart.rs`  | `auto-launch` wrapper for "launch at login". |
+| `autostart.rs`  | `LaunchAtLogin` (off, user, admin) and its OS registration: `auto-launch` on Linux and macOS; on Windows an HKCU `Run` value (path quoted) or, for admin, a per-user Task Scheduler task. Transitions undo themselves on failure. |
 | `icon.rs`       | Composes the logo SVG on a status-coloured square and rasterizes it with `resvg`. `Tone::of(Status)` maps status to icon. |
 
 ## Observe locally, act through the CLI
@@ -78,7 +80,7 @@ way.) Icons are rasterized once per `Tone` and cached.
 
 - A `SystemTrayIcon` root exposes none of its builtin properties or callbacks to Rust, so
   `ui/tray.slint` re-exposes them: `status-icon`, `status-tooltip` and `tray-clicked`.
-- Menu items cannot show icons on any backend in Slint 1.18 (the Linux backend only passes
+- Menu items cannot show icons on any backend in Slint 1.19 (the Linux backend only passes
   label and enabled), so the status dot is a colour-circle glyph in the label.
 - Its `Menu` may use `if` and `for`, but cannot itself sit inside one.
 - Menu items are not used as checkboxes; toggles live in the Settings dialog.

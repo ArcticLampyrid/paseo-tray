@@ -91,7 +91,10 @@ mod tests {
     use crate::{config::Settings, home::Config};
 
     fn with(state: State, web_ui_enabled: bool) -> AppState {
-        let mut app = AppState::new(Settings::default(), false);
+        let mut app = AppState::new(
+            Settings::default(),
+            Some(crate::autostart::LaunchAtLogin::Off),
+        );
         app.snapshot = Some(Snapshot::Known(Daemon {
             config: Config {
                 listen: "0.0.0.0:6767".into(),
@@ -159,7 +162,10 @@ mod tests {
 
     #[test]
     fn unavailable_shows_the_reason_and_locks_daemon_items() {
-        let mut state = AppState::new(Settings::default(), false);
+        let mut state = AppState::new(
+            Settings::default(),
+            Some(crate::autostart::LaunchAtLogin::Off),
+        );
         state.snapshot = Some(Snapshot::Unavailable("invalid config\nmore".into()));
         let v = view(&state);
         assert_eq!(v.error_line, "Error: invalid config");

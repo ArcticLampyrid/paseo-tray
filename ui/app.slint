@@ -143,6 +143,8 @@ export component SettingsDialog inherits Window {
     in-out property <bool> auto-start;
     in-out property <bool> auto-stop;
     in-out property <bool> launch-at-login;
+    in property <bool> supports-launch-as-admin;
+    in-out property <bool> launch-as-admin;
     callback save();
     callback dismiss();
 
@@ -166,6 +168,14 @@ export component SettingsDialog inherits Window {
         CheckBox { text: "Start daemon when the tray launches"; checked <=> root.auto-start; }
         CheckBox { text: "Stop daemon when the tray quits"; checked <=> root.auto-stop; }
         CheckBox { text: "Launch tray at login"; checked <=> root.launch-at-login; }
+        if root.supports-launch-as-admin : HorizontalLayout {
+            padding-left: 24px;
+            CheckBox {
+                text: "Launch as administrator";
+                checked <=> root.launch-as-admin;
+                enabled: root.launch-at-login;
+            }
+        }
         if root.message != "" : Message { text: root.message; error: true; }
         HorizontalLayout {
             spacing: 8px;

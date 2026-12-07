@@ -69,7 +69,11 @@ struct App {
 pub fn run() -> Result<()> {
     let settings = config::load();
     let cli = Cli::new(&settings)?;
-    let state = AppState::new(settings, autostart::is_enabled());
+    // Unreadable, it is unknown rather than off: whatever Settings saves is registered.
+    let launch_at_login = autostart::current()
+        .inspect_err(|e| eprintln!("paseo-tray: cannot read launch at login: {e:#}"))
+        .ok();
+    let state = AppState::new(settings, launch_at_login);
 
     let tray = Tray::new()?;
     tray.on_choose(|id| {
@@ -105,7 +109,6 @@ pub fn run() -> Result<()> {
     }) {
         eprintln!("paseo-tray: cannot install signal handler: {e}");
     }
-
     slint::run_event_loop_until_quit()?;
     APP.set(None); // removes the tray icon
     Ok(())
@@ -156,11 +159,18 @@ impl App {
                     fail(format!("cannot save settings: {e:#}"));
                 }
             }
-            Effect::SetLaunchAtLogin(enabled) => {
-                if let Err(e) = autostart::set_enabled(enabled) {
-                    fail(format!("cannot change launch at login: {e:#}"));
-                }
-                let _ = send(Event::LaunchAtLoginChanged(autostart::is_enabled()));
+            Effect::SetLaunchAtLogin(mode) => {
+                thread::spawn(move || {
+                    let changed = autostart::set(mode);
+                    let registered = autostart::current();
+                    // The change's own failure says more than the readback's.
+                    match (changed, &registered) {
+                        (Err(e), _) => fail(format!("cannot change launch at login: {e:#}")),
+                        (Ok(()), Err(e)) => fail(format!("cannot read launch at login: {e:#}")),
+                        (Ok(()), Ok(_)) => {}
+                    }
+                    let _ = send(Event::LaunchAtLoginChanged(registered.ok()));
+                });
             }
             Effect::Exit => {
                 let _ = self.tray.hide();
@@ -185,8 +195,10 @@ impl App {
             }
             Dialog::Pair => self.dialogs.pair = Some(dialogs::open_pair(cli)?),
             Dialog::Settings => {
-                let settings =
-                    dialogs::open_settings(&self.state.settings, self.state.launch_at_login)?;
+                let settings = dialogs::open_settings(
+                    &self.state.settings,
+                    self.state.desired_launch_at_login(),
+                )?;
                 self.dialogs.settings = Some(settings);
             }
         }

@@ -3,6 +3,7 @@
 
 use crate::{
     actions::{Action, Dialog},
+    autostart::LaunchAtLogin,
     config::Settings,
     daemon::{Daemon, Snapshot, State, Status},
 };
@@ -14,26 +15,55 @@ pub struct AppState {
     pub snapshot: Option<Snapshot>,
     /// Transitional status while a daemon command is running.
     pub busy: Option<Status>,
-    pub launch_at_login: bool,
+    /// What the OS has registered, as last read back; `None` while no readback has
+    /// succeeded.
+    pub launch_at_login: Option<LaunchAtLogin>,
+    launch_sync: LaunchSync,
     pub last_error: Option<String>,
     /// Bumped whenever the CLI path or daemon home changes; polls from an older
     /// generation describe a different daemon and are dropped.
     pub generation: u64,
     bootstrapped: bool,
-    quitting: bool,
+    quit: Quit,
+}
+
+/// Registering launch at login. One worker at a time, since two would race on the same
+/// task and `Run` value; of the modes saved meanwhile, only the latest waits its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LaunchSync {
+    #[default]
+    Idle,
+    Applying {
+        target: LaunchAtLogin,
+        queued: Option<LaunchAtLogin>,
+    },
+}
+
+/// How far quitting has got. The tray exits once the daemon is dealt with and no
+/// launch-at-login worker is running: one cut off halfway could leave both registrations,
+/// or none, and a queued mode would never be registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Quit {
+    #[default]
+    No,
+    /// Waiting for a daemon command: the one running, or the stop.
+    Daemon,
+    /// The daemon is dealt with; waiting for launch at login to be registered.
+    Registration,
 }
 
 impl AppState {
-    pub fn new(settings: Settings, launch_at_login: bool) -> Self {
+    pub fn new(settings: Settings, launch_at_login: Option<LaunchAtLogin>) -> Self {
         Self {
             settings,
             snapshot: None,
             busy: None,
             launch_at_login,
+            launch_sync: LaunchSync::Idle,
             last_error: None,
             generation: 0,
             bootstrapped: false,
-            quitting: false,
+            quit: Quit::No,
         }
     }
 
@@ -46,6 +76,17 @@ impl AppState {
 
     pub fn observed(&self) -> Option<Status> {
         self.snapshot.as_ref().map(Snapshot::status)
+    }
+
+    /// The launch-at-login mode most recently asked for, for the settings dialog.
+    pub fn desired_launch_at_login(&self) -> LaunchAtLogin {
+        match self.launch_sync {
+            LaunchSync::Applying {
+                queued: Some(mode), ..
+            }
+            | LaunchSync::Applying { target: mode, .. } => mode,
+            LaunchSync::Idle => self.launch_at_login.unwrap_or_default(),
+        }
     }
 }
 
@@ -63,9 +104,11 @@ pub enum Event {
     /// The settings dialog was saved.
     SettingsSaved {
         settings: Settings,
-        launch_at_login: bool,
+        launch_at_login: LaunchAtLogin,
     },
-    LaunchAtLoginChanged(bool),
+    /// What is registered now, after an attempt to change it; `None` if that could not
+    /// be read back.
+    LaunchAtLoginChanged(Option<LaunchAtLogin>),
     /// The tray icon itself was clicked (not its menu).
     TrayClicked,
     /// Something changed outside the tray's own commands; look at the daemon again.
@@ -86,8 +129,17 @@ pub enum Effect {
     /// tagging its polls with the generation.
     Reconfigure(Settings, u64),
     Persist(Settings),
-    SetLaunchAtLogin(bool),
+    /// Register the mode with the OS on a worker thread (it may wait for a UAC prompt).
+    SetLaunchAtLogin(LaunchAtLogin),
     Exit,
+}
+
+fn register(state: &mut AppState, effects: &mut Vec<Effect>, mode: LaunchAtLogin) {
+    state.launch_sync = LaunchSync::Applying {
+        target: mode,
+        queued: None,
+    };
+    effects.push(Effect::SetLaunchAtLogin(mode));
 }
 
 pub fn update(state: &AppState, event: Event) -> (AppState, Vec<Effect>) {
@@ -101,7 +153,11 @@ pub fn update(state: &AppState, event: Event) -> (AppState, Vec<Effect>) {
             next.snapshot = Some(snapshot);
             if !next.bootstrapped {
                 next.bootstrapped = true;
-                if next.settings.auto_start_daemon && next.observed() == Some(Status::Stopped) {
+                // Quitting owns the daemon, even before the first poll.
+                if next.quit == Quit::No
+                    && next.settings.auto_start_daemon
+                    && next.observed() == Some(Status::Stopped)
+                {
                     dispatch(&mut next, &mut effects, Action::Start);
                 }
             }
@@ -113,7 +169,7 @@ pub fn update(state: &AppState, event: Event) -> (AppState, Vec<Effect>) {
             // Only daemon commands change what there is to observe.
             if action.busy_status().is_some() {
                 next.busy = None;
-                if next.quitting {
+                if next.quit == Quit::Daemon {
                     // The command that delayed shutdown is done; stop the daemon unless that
                     // was the stop itself (a failed stop must not keep the tray alive).
                     stop_and_exit(&mut next, &mut effects, action);
@@ -138,11 +194,34 @@ pub fn update(state: &AppState, event: Event) -> (AppState, Vec<Effect>) {
                 Effect::Persist(settings.clone()),
                 Effect::Reconfigure(settings, next.generation),
             ]);
-            if launch_at_login != next.launch_at_login {
-                effects.push(Effect::SetLaunchAtLogin(launch_at_login));
+            match &mut next.launch_sync {
+                LaunchSync::Applying { target, queued } => {
+                    *queued = (launch_at_login != *target).then_some(launch_at_login);
+                }
+                LaunchSync::Idle if next.launch_at_login != Some(launch_at_login) => {
+                    register(&mut next, &mut effects, launch_at_login);
+                }
+                LaunchSync::Idle => {}
             }
         }
-        Event::LaunchAtLoginChanged(on) => next.launch_at_login = on,
+        Event::LaunchAtLoginChanged(readback) => {
+            // Unreadable, nothing is known: the last mode read may be gone, so the next save
+            // is registered whatever it is.
+            next.launch_at_login = readback;
+            let queued = match next.launch_sync {
+                LaunchSync::Applying { queued, .. } => queued,
+                LaunchSync::Idle => None,
+            };
+            next.launch_sync = LaunchSync::Idle;
+            // Compared with what is registered now, not what was asked: a declined prompt
+            // may already have left the queued mode in place. Unread, it may not have.
+            if let Some(queued) = queued.filter(|&q| readback != Some(q)) {
+                register(&mut next, &mut effects, queued);
+            }
+            if next.quit == Quit::Registration {
+                exit_when_registered(&next, &mut effects);
+            }
+        }
         Event::TrayClicked => {
             if let Some(action) = primary_action(&next) {
                 choose(&mut next, &mut effects, action);
@@ -175,7 +254,8 @@ fn choose(next: &mut AppState, effects: &mut Vec<Effect>, action: Action) {
     }
     match action {
         Action::Quit => begin_quit(next, effects),
-        _ if next.busy.is_some() && action.busy_status().is_some() => {}
+        // Quitting owns the daemon from here: a start now would outlive the tray.
+        _ if (next.busy.is_some() || next.quit != Quit::No) && action.busy_status().is_some() => {}
         _ => dispatch(next, effects, action),
     }
 }
@@ -187,10 +267,10 @@ fn dispatch(next: &mut AppState, effects: &mut Vec<Effect>, action: Action) {
 }
 
 fn begin_quit(next: &mut AppState, effects: &mut Vec<Effect>) {
-    if next.quitting {
+    if next.quit != Quit::No {
         return;
     }
-    next.quitting = true;
+    next.quit = Quit::Daemon;
     // A running command must finish first: stopping concurrently would race with it.
     // `Finished` continues the shutdown.
     if next.busy.is_some() {
@@ -200,7 +280,7 @@ fn begin_quit(next: &mut AppState, effects: &mut Vec<Effect>) {
     if may_be_up {
         stop_and_exit(next, effects, Action::Quit);
     } else {
-        effects.push(Effect::Exit);
+        daemon_done(next, effects);
     }
 }
 
@@ -211,6 +291,18 @@ fn stop_and_exit(next: &mut AppState, effects: &mut Vec<Effect>, after: Action) 
         next.busy = Some(Status::Stopping);
         effects.push(Effect::Spawn(Action::Stop));
     } else {
+        daemon_done(next, effects);
+    }
+}
+
+/// The daemon needs nothing more before the tray exits.
+fn daemon_done(next: &mut AppState, effects: &mut Vec<Effect>) {
+    next.quit = Quit::Registration;
+    exit_when_registered(next, effects);
+}
+
+fn exit_when_registered(next: &AppState, effects: &mut Vec<Effect>) {
+    if next.launch_sync == LaunchSync::Idle {
         effects.push(Effect::Exit);
     }
 }
@@ -253,7 +345,7 @@ mod tests {
     }
 
     fn state(settings: Settings) -> AppState {
-        AppState::new(settings, false)
+        AppState::new(settings, Some(LaunchAtLogin::Off))
     }
 
     #[test]
@@ -320,7 +412,7 @@ mod tests {
         };
         let event = Event::SettingsSaved {
             settings: new.clone(),
-            launch_at_login: true,
+            launch_at_login: LaunchAtLogin::User,
         };
         let (s, fx) = update(&state(Settings::default()), event);
         assert_eq!(s.settings, new);
@@ -329,9 +421,188 @@ mod tests {
             [
                 Effect::Persist(new.clone()),
                 Effect::Reconfigure(new, 0),
-                Effect::SetLaunchAtLogin(true)
+                Effect::SetLaunchAtLogin(LaunchAtLogin::User)
             ]
         );
+    }
+
+    fn saved(state: &AppState, mode: LaunchAtLogin) -> (AppState, Vec<Effect>) {
+        update(
+            state,
+            Event::SettingsSaved {
+                settings: state.settings.clone(),
+                launch_at_login: mode,
+            },
+        )
+    }
+
+    fn registrations(fx: &[Effect]) -> Vec<Effect> {
+        fx.iter()
+            .filter(|e| matches!(e, Effect::SetLaunchAtLogin(_)))
+            .cloned()
+            .collect()
+    }
+
+    fn read_back(state: &AppState, mode: Option<LaunchAtLogin>) -> (AppState, Vec<Effect>) {
+        update(state, Event::LaunchAtLoginChanged(mode))
+    }
+
+    #[test]
+    fn launch_at_login_is_registered_only_when_its_mode_changes() {
+        use LaunchAtLogin::*;
+        let s = AppState::new(Settings::default(), Some(User));
+        assert_eq!(registrations(&saved(&s, User).1), []);
+        let (s, fx) = saved(&s, Admin);
+        assert_eq!(registrations(&fx), [Effect::SetLaunchAtLogin(Admin)]);
+        assert_eq!(s.launch_at_login, Some(User), "until it is registered");
+
+        // A declined UAC prompt leaves the user entry in place; the tray shows that.
+        let (s, fx) = read_back(&s, Some(User));
+        assert_eq!((s.launch_at_login, fx), (Some(User), vec![]));
+        let (s, _) = saved(&s, Admin);
+        let (s, _) = read_back(&s, Some(Admin));
+        assert_eq!(s.launch_at_login, Some(Admin));
+        let (_, fx) = saved(&s, Off);
+        assert_eq!(registrations(&fx), [Effect::SetLaunchAtLogin(Off)]);
+    }
+
+    #[test]
+    fn launch_at_login_registers_one_mode_at_a_time_and_the_latest_last() {
+        use LaunchAtLogin::*;
+        let s = AppState::new(Settings::default(), Some(Off));
+        let (s, fx) = saved(&s, Admin);
+        assert_eq!(registrations(&fx), [Effect::SetLaunchAtLogin(Admin)]);
+        let (s, _) = saved(&s, User);
+        let (s, fx) = saved(&s, Off);
+        assert_eq!(registrations(&fx), [], "queued while Admin is in flight");
+        assert_eq!(
+            (s.launch_at_login, s.desired_launch_at_login()),
+            (Some(Off), Off)
+        );
+
+        let (s, fx) = read_back(&s, Some(Admin));
+        assert_eq!(fx, [Effect::SetLaunchAtLogin(Off)]);
+        assert_eq!(
+            (s.launch_at_login, s.desired_launch_at_login()),
+            (Some(Admin), Off)
+        );
+        let (s, _) = saved(&s, User);
+        let (s, fx) = read_back(&s, Some(Off));
+        assert_eq!(fx, [Effect::SetLaunchAtLogin(User)]);
+        let (s, fx) = read_back(&s, Some(User));
+        assert_eq!((s.desired_launch_at_login(), fx), (User, vec![]));
+
+        // Saving the in-flight mode again drops the queued one; if the OS already has
+        // the queued mode once the worker finishes (a declined prompt), nothing runs.
+        let (s, _) = saved(&s, Admin);
+        let (s, _) = saved(&s, Off);
+        let (s, _) = saved(&s, Admin);
+        assert_eq!(s.desired_launch_at_login(), Admin);
+        let (s, fx) = read_back(&s, Some(Admin));
+        assert_eq!(fx, []);
+        let (s, _) = saved(&s, User);
+        let (s, _) = saved(&s, Admin);
+        let (s, fx) = read_back(&s, Some(Admin));
+        assert_eq!((s.desired_launch_at_login(), fx), (Admin, vec![]));
+    }
+
+    /// A readback that fails says nothing about what is registered: the mode becomes
+    /// unknown, and whatever is saved or queued next is registered.
+    #[test]
+    fn an_unreadable_registration_is_not_taken_for_off() {
+        use LaunchAtLogin::*;
+        let s = AppState::new(Settings::default(), Some(Off));
+        let (s, _) = saved(&s, Admin);
+        let (s, fx) = read_back(&s, None);
+        assert_eq!((s.launch_at_login, fx), (None, vec![]));
+        assert_eq!(s.desired_launch_at_login(), Off, "shown as off");
+        let (s, fx) = saved(&s, Off);
+        assert_eq!(
+            registrations(&fx),
+            [Effect::SetLaunchAtLogin(Off)],
+            "Admin may be there"
+        );
+        let (s, _) = read_back(&s, Some(Off));
+
+        let (s, _) = saved(&s, Admin);
+        let (s, _) = saved(&s, Off);
+        let (s, fx) = read_back(&s, None);
+        assert_eq!(fx, [Effect::SetLaunchAtLogin(Off)], "the queued Off runs");
+        assert_eq!(s.desired_launch_at_login(), Off);
+
+        // Unknown from the start: any mode saved is registered, and Settings shows off.
+        let s = AppState::new(Settings::default(), None);
+        assert_eq!(s.desired_launch_at_login(), Off);
+        assert_eq!(
+            registrations(&saved(&s, Off).1),
+            [Effect::SetLaunchAtLogin(Off)]
+        );
+    }
+
+    /// Quitting must not cut a registration off halfway, nor drop the one queued after it.
+    #[test]
+    fn quit_waits_for_launch_at_login_to_be_registered() {
+        use LaunchAtLogin::*;
+        let settings = Settings {
+            auto_start_daemon: false,
+            ..Settings::default()
+        };
+        let (s, _) = update(
+            &AppState::new(settings, Some(User)),
+            polled(Status::Stopped),
+        );
+        let (s, fx) = saved(&s, Admin);
+        assert_eq!(registrations(&fx), [Effect::SetLaunchAtLogin(Admin)]);
+        let (s, _) = saved(&s, Off);
+        let (s, fx) = update(&s, Event::Terminate);
+        assert_eq!(
+            fx,
+            [],
+            "the daemon is stopped, but Admin is being registered"
+        );
+        let (s, fx) = update(&s, Event::Chose(Action::Start));
+        assert_eq!(fx, [], "no daemon command once quitting");
+        let (s, fx) = read_back(&s, Some(Admin));
+        assert_eq!(fx, [Effect::SetLaunchAtLogin(Off)], "then the queued Off");
+        let (_, fx) = read_back(&s, Some(Off));
+        assert_eq!(fx, [Effect::Exit]);
+    }
+
+    /// Quit before the first poll: the poll must not start the daemon it finds stopped.
+    #[test]
+    fn quit_before_the_first_poll_does_not_start_the_daemon() {
+        use LaunchAtLogin::*;
+        let s = AppState::new(Settings::default(), Some(User));
+        let (s, _) = saved(&s, Admin);
+        let (s, fx) = update(&s, Event::Terminate);
+        assert_eq!(fx, [], "Admin is being registered");
+        let (s, fx) = update(&s, polled(Status::Stopped));
+        assert_eq!(fx, [], "no auto-start while quitting");
+        assert_eq!(s.status(), Status::Stopped);
+        let (_, fx) = read_back(&s, Some(Admin));
+        assert_eq!(fx, [Effect::Exit]);
+    }
+
+    /// Both have to finish, in either order: the daemon's stop and the registration.
+    #[test]
+    fn quit_waits_for_both_the_daemon_and_launch_at_login() {
+        use LaunchAtLogin::*;
+        let stopped = Event::Finished {
+            action: Action::Stop,
+            error: None,
+        };
+        let (s, _) = update(&state(Settings::default()), polled(Status::Running));
+        let (s, _) = saved(&s, User);
+        let (s, fx) = update(&s, Event::Terminate);
+        assert_eq!(fx, [Effect::Spawn(Action::Stop)]);
+
+        let (a, fx) = update(&s, stopped.clone());
+        assert_eq!(fx, [], "still registering");
+        assert_eq!(read_back(&a, Some(User)).1, [Effect::Exit]);
+
+        let (b, fx) = read_back(&s, Some(User));
+        assert_eq!(fx, [], "still stopping");
+        assert_eq!(update(&b, stopped).1, [Effect::Exit]);
     }
 
     #[test]
@@ -448,7 +719,7 @@ mod tests {
             &s,
             Event::SettingsSaved {
                 settings: same,
-                launch_at_login: false,
+                launch_at_login: LaunchAtLogin::Off,
             },
         );
         assert!(kept.snapshot.is_some());
@@ -461,7 +732,7 @@ mod tests {
             &s,
             Event::SettingsSaved {
                 settings: moved.clone(),
-                launch_at_login: false,
+                launch_at_login: LaunchAtLogin::Off,
             },
         );
         assert_eq!(s.snapshot, None);

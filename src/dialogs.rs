@@ -5,6 +5,7 @@
 use crate::{
     actions::Action,
     app::send,
+    autostart::{self, LaunchAtLogin},
     cli::Cli,
     config::Settings,
     daemon_config::{self, Field, Form, Group, Kind, FIELDS},
@@ -306,14 +307,16 @@ fn finish_daemon(dialog: &DaemonDialog, result: Result<Vec<String>>, daemon_runn
 
 // ---- settings ---------------------------------------------------------------
 
-pub fn open_settings(current: &Settings, launch_at_login: bool) -> Result<SettingsDialog> {
+pub fn open_settings(current: &Settings, launch_at_login: LaunchAtLogin) -> Result<SettingsDialog> {
     let dialog = SettingsDialog::new()?;
     dialog.set_cli_path(path_text(&current.cli_path));
     dialog.set_home(path_text(&current.home));
     dialog.set_poll_interval(current.poll_interval_secs.to_string().into());
     dialog.set_auto_start(current.auto_start_daemon);
     dialog.set_auto_stop(current.auto_stop_daemon);
-    dialog.set_launch_at_login(launch_at_login);
+    dialog.set_launch_at_login(launch_at_login != LaunchAtLogin::Off);
+    dialog.set_supports_launch_as_admin(autostart::supports_admin());
+    dialog.set_launch_as_admin(launch_at_login == LaunchAtLogin::Admin);
     dialog.on_dismiss(close_on(&dialog));
     let weak = dialog.as_weak();
     dialog.on_save(move || {
@@ -329,7 +332,10 @@ pub fn open_settings(current: &Settings, launch_at_login: bool) -> Result<Settin
             Ok(settings) => {
                 let _ = send(Event::SettingsSaved {
                     settings,
-                    launch_at_login: dialog.get_launch_at_login(),
+                    launch_at_login: LaunchAtLogin::from_choices(
+                        dialog.get_launch_at_login(),
+                        dialog.get_launch_as_admin(),
+                    ),
                 });
                 let _ = dialog.hide();
             }

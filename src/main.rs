@@ -18,6 +18,8 @@ mod password;
 #[cfg(windows)]
 mod pipe;
 mod rpc;
+#[cfg(windows)]
+mod session;
 mod state;
 mod view;
 mod watch;

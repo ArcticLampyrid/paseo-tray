@@ -109,6 +109,15 @@ pub fn run() -> Result<()> {
     }) {
         eprintln!("paseo-tray: cannot install signal handler: {e}");
     }
+    // Logoff and shutdown follow it too. Dropped once the event loop is done, which lets a
+    // waiting session end go on.
+    #[cfg(windows)]
+    let _session = crate::session::SessionEnd::spawn(|| {
+        let _ = send(Event::Terminate);
+    })
+    .inspect_err(|e| eprintln!("paseo-tray: cannot watch for logoff and shutdown: {e}"))
+    .ok();
+
     slint::run_event_loop_until_quit()?;
     APP.set(None); // removes the tray icon
     Ok(())

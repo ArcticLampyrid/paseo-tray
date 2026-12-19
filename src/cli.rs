@@ -12,7 +12,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
     program: OsString,
     home: PathBuf,

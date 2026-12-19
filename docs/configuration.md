@@ -1,22 +1,30 @@
 # Configuration
 
-Use **Configuration → Settings…** in the tray menu. Changes apply immediately, without
-restarting the tray. Changing the CLI path or daemon home switches to another daemon: its
-windows (password, pairing, daemon settings) close. That save is refused while a daemon
-command or save is running or the tray is quitting: nothing is saved, and the Settings
-window stays open and says why.
+Use **Configuration → Settings…** in the tray menu. Changes apply as soon as they are
+saved to `config.toml`, without restarting the tray. If they cannot be (the daemon home
+cannot be resolved, or the file cannot be written), nothing changes and the Settings window
+stays open and says why. Changing the CLI path or daemon home switches to another daemon:
+its windows (password, pairing, daemon settings) close. That save is refused while a
+daemon command or save is running or the tray is quitting: nothing is saved, and the
+Settings window says why. Changing only the poll interval or the other options keeps
+watching the same daemon.
 
 Settings are stored in `~/.config/paseo-tray/config.toml` on Linux and
 `%APPDATA%\paseo-tray\config.toml` on Windows (the platform's config directory
 elsewhere). You can edit the file by hand, but it is only read when the
-tray starts. Every key is optional.
+tray starts. Every key is optional; a missing file means the defaults below. If the file
+cannot be read or is invalid (bad TOML, a wrong type, an interval out of range), the tray
+starts with the defaults but with `auto_start_daemon` and `auto_stop_daemon` off, so it
+neither starts nor stops a daemon on settings you did not choose, and shows the error in
+its menu until the Settings window saves over the broken file. A symlink to a file that is
+gone counts as broken, not missing.
 
 ```toml
 cli_path = "/usr/local/bin/paseo"   # omit to search PATH
 home = "/home/me/.paseo"            # daemon home; omit for $PASEO_HOME, else ~/.paseo
 auto_start_daemon  = true           # start the daemon when the tray launches
 auto_stop_daemon   = true           # stop the daemon when the tray quits
-poll_interval_secs = 5              # safety-net re-check interval, at least 1
+poll_interval_secs = 5              # safety-net re-check interval, 1 to 3600
 ```
 
 `cli_path` and `PATH` are searched as a shell would, so on Windows the `paseo.cmd` that

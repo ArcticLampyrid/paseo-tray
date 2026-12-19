@@ -32,7 +32,7 @@ one daemon mutation at a time, switching targets, applying saved settings) live 
 | `cli.rs`        | The only code that spawns `paseo`, used for commands only. Owns the program path and the resolved home. |
 | `password.rs`   | `Password` (validated once, redacted `Debug`, not `Clone`); hashes it, writes it into the daemon config and has a running daemon reload it. |
 | `pairing.rs`    | Fetches the pairing offer and renders its QR code. |
-| `config.rs`     | The tray's own settings file, the only persistent state the app owns. |
+| `config.rs`     | The tray's own settings file, the only persistent state the app owns, and `PollInterval`, validated once. A broken file loads as `Settings::fail_safe` plus the reason. |
 | `autostart.rs`  | `LaunchAtLogin` (off, user, admin) and its OS registration: `auto-launch` on Linux and macOS; on Windows an HKCU `Run` value (path quoted) or, for admin, a per-user Task Scheduler task. Transitions undo themselves on failure. |
 | `icon.rs`       | Composes the logo SVG on a status-coloured square and rasterizes it with `resvg`. `Tone::of(Status)` maps status to icon. |
 
@@ -55,8 +55,35 @@ another target, so a click in a dialog of daemon A cannot act on daemon B.
 
 The switch is refused while a mutation runs or the tray quits: the running command, or the
 stop that ends quitting, belongs to the current target. Nothing is saved, and the settings
-dialog stays open showing why (`Effect::RefuseSettings`); it closes only once `update`
-accepts a save (`Effect::CloseSettings`).
+dialog stays open showing why (`Effect::RefuseSettings`).
+
+## Saving settings
+
+Settings are written before they take effect, so the tray never runs on settings that are
+not on disk:
+
+```
+dialog ──SaveSettings──► update (records the save) ──PersistSettings──► worker
+       ◄──Close/RefuseSettings── update (applies it, or not) ◄──SettingsPersisted──┘
+```
+
+- The dialog validates the form (`config::PollInterval` is the one check of the interval,
+  for the dialog and `config.toml` alike); `update` admits one save at a time and refuses a
+  switch of target as above.
+- The worker resolves the CLI and home first and writes `config.toml` (atomically) only if
+  that succeeds; a drop guard reports even a panic, so a save cannot stay pending.
+- Only then does `update` replace `AppState::settings`, close the dialog and register
+  launch at login. On failure nothing changes, and the dialog stays open with the reason.
+- While a save that switches the target is written, no mutation starts (`AppState::idle`),
+  nor does auto-start: it would belong to the target being left. Quitting waits for any
+  save, since it decides whether the daemon is stopped, and which one.
+- Opening Settings while a save is written keeps the dialog that holds it, so a failure
+  leaves the submitted form there to correct.
+- A broken settings file at startup is reported as `AppState::config_error`, apart from
+  `last_error` (which the next mutation replaces); a successful save clears it.
+- Only what changed reaches the poller: a new target replaces its `Observer` and `Watcher`
+  (`Reconfigure`), a new interval alone keeps them (`SetPollInterval`), and the other
+  preferences leave it alone.
 
 ## Mutations
 
@@ -82,7 +109,8 @@ menu / dialog ──Request──► update (admits it if the slot is free, the 
   in `AppState`.
 - Read-only work stays outside the slot: fetching a pairing offer (tickets make a later
   fetch win), opening the WebUI or log, and registering launch at login, which has its own
-  queue (`LaunchSync`).
+  queue (`LaunchSync`). So does saving the tray's own settings, except that one switching
+  the target holds the slot off until it is done.
 
 ## Observing after a mutation
 
@@ -112,22 +140,26 @@ of the mutation running, or of the finished one not yet observed. Use
 mutation running and the observation after it, then stops the daemon if `auto_stop_daemon`
 is on and the daemon is running or starting. A stop finishing while quitting, the tray's or
 the user's, ends the wait whether or not it succeeded, so a failing stop cannot keep the
-tray alive. In `Registration` it waits for launch at login to be registered, the mode queued
-meanwhile included.
+tray alive. `Daemon` also waits for settings being saved, which may change
+`auto_stop_daemon` or the target. In `Registration` it waits for launch at login to be
+registered, the mode queued meanwhile included, and for a settings save admitted meanwhile.
+Every such worker reports through a drop guard (`Completion`), so even a panic cannot hold
+the exit off.
 
 ## Threading
 
 Everything that touches Slint runs on the UI thread. Threads (the poller, the watcher,
 command workers, dialog workers) never touch UI objects directly: they call
 `app::send(Event)`, or use a `slint::Weak` with `upgrade_in_event_loop`. Anything that
-shells out runs on a worker started by an effect (`Mutate`, `OpenExternal`) so the event
-loop never blocks; so does the daemon settings dialog's first read of `config.json`.
+shells out or writes a file runs on a worker started by an effect (`Mutate`,
+`OpenExternal`, `PersistSettings`) so the event loop never blocks; so does the daemon
+settings dialog's first read of `config.json`.
 
 The poller thread owns the `Observer` (and so the daemon connection) and a `Watcher`. It
 observes once per wake-up: the interval, a `PollMsg::Wake` from the watcher, a
-`PollMsg::Fresh(revision)` from `update`, or a `Reconfigure` with a new target, which
-replaces both (settings that name no daemon make every observation unavailable). Queued
-wake-ups are coalesced; the newest revision received is kept for tagging.
+`PollMsg::Fresh(revision)` from `update`, a `Reconfigure` with a new target, which
+replaces both, or a `SetInterval`, which keeps them. Queued wake-ups are coalesced; the
+newest revision received is kept for tagging.
 
 ## Rendering
 

@@ -8,7 +8,7 @@ use crate::{
     app::send,
     autostart::{self, LaunchAtLogin},
     cli::Cli,
-    config::Settings,
+    config::{PollInterval, Settings},
     daemon_config::{self, Field, Form, Group, Kind, FIELDS},
     home,
     pairing::{self, Offer},
@@ -394,7 +394,7 @@ pub fn open_settings(current: &Settings, launch_at_login: LaunchAtLogin) -> Resu
     let dialog = SettingsDialog::new()?;
     dialog.set_cli_path(path_text(&current.cli_path));
     dialog.set_home(path_text(&current.home));
-    dialog.set_poll_interval(current.poll_interval_secs.to_string().into());
+    dialog.set_poll_interval(current.poll_interval.to_string().into());
     dialog.set_auto_start(current.auto_start_daemon);
     dialog.set_auto_stop(current.auto_stop_daemon);
     dialog.set_launch_at_login(launch_at_login != LaunchAtLogin::Off);
@@ -411,11 +411,11 @@ pub fn open_settings(current: &Settings, launch_at_login: LaunchAtLogin) -> Resu
             auto_start: dialog.get_auto_start(),
             auto_stop: dialog.get_auto_stop(),
         };
-        // Closed only once `update` accepts the settings; a refusal shows here.
+        // Closed only once the settings are saved; a refusal or failure shows here.
         match apply_form(form) {
             Ok(settings) => {
                 dialog.set_message(SharedString::new());
-                let _ = send(Event::SettingsSaved {
+                let _ = send(Event::SaveSettings {
                     settings,
                     launch_at_login: LaunchAtLogin::from_choices(
                         dialog.get_launch_at_login(),
@@ -438,20 +438,17 @@ struct SettingsForm {
     auto_stop: bool,
 }
 
-fn apply_form(form: SettingsForm) -> Result<Settings, &'static str> {
-    let poll_interval_secs = form
+fn apply_form(form: SettingsForm) -> Result<Settings, String> {
+    let poll_interval = form
         .poll_interval
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|&n| n >= 1)
-        .ok_or("Poll interval must be a whole number of seconds, at least 1")?;
+        .parse::<PollInterval>()
+        .map_err(|e| e.to_string())?;
     Ok(Settings {
         cli_path: non_empty_path(&form.cli_path),
         home: non_empty_path(&form.home),
         auto_start_daemon: form.auto_start,
         auto_stop_daemon: form.auto_stop,
-        poll_interval_secs,
+        poll_interval,
     })
 }
 
@@ -508,14 +505,14 @@ mod tests {
         assert_eq!(s.cli_path, Some(PathBuf::from("/opt/paseo")));
         assert_eq!(s.home, None);
         assert_eq!(
-            (
-                s.poll_interval_secs,
-                s.auto_start_daemon,
-                s.auto_stop_daemon
-            ),
-            (7, false, true)
+            (s.poll_interval, s.auto_start_daemon, s.auto_stop_daemon),
+            ("7".parse().unwrap(), false, true)
         );
-        assert!(apply_form(form("0", "")).is_err());
-        assert!(apply_form(form("abc", "")).is_err());
+        for bad in ["0", "3601", "abc"] {
+            assert_eq!(
+                apply_form(form(bad, "")),
+                Err(crate::config::InvalidPollInterval.to_string())
+            );
+        }
     }
 }

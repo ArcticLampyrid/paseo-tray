@@ -4,11 +4,13 @@
 use crate::{
     actions::{Action, Dialog, External, Intent, LifecycleCommand},
     autostart::LaunchAtLogin,
+    cli::Cli,
     config::Settings,
     daemon::{Daemon, Snapshot, State, Status},
     daemon_config::Edit,
     password::Password,
 };
+use std::time::Duration;
 
 /// The daemon the tray is looking at: its CLI path and home. A new one is issued whenever
 /// either changes; polls, dialogs and requests tagged with an older one concern a
@@ -111,9 +113,21 @@ pub struct AppState {
     pub launch_at_login: Option<LaunchAtLogin>,
     launch_sync: LaunchSync,
     pub last_error: Option<String>,
+    /// Why the settings file was not used at startup, until settings are saved. Kept apart
+    /// from `last_error`, which the next mutation replaces: it holds until the file is fixed.
+    config_error: Option<String>,
     pub target: TargetId,
+    /// Settings saved in the dialog and on their way to disk: they replace `settings`
+    /// only once they are there.
+    settings_save: Option<SettingsSave>,
     bootstrapped: bool,
     quit: Quit,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SettingsSave {
+    settings: Settings,
+    launch_at_login: LaunchAtLogin,
 }
 
 /// Registering launch at login. One worker at a time, since two would race on the same
@@ -129,15 +143,18 @@ enum LaunchSync {
 }
 
 /// How far quitting has got. The tray exits once the daemon is dealt with and no
-/// launch-at-login worker is running: one cut off halfway could leave both registrations,
-/// or none, and a queued mode would never be registered.
+/// launch-at-login or settings worker is running: a registration cut off halfway could
+/// leave both registrations, or none, a queued mode would never be registered, and settings
+/// written would never be reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Quit {
     #[default]
     No,
-    /// Waiting for the daemon: the mutation running, the observation after it, or the stop.
+    /// Waiting for the daemon: the mutation running, the observation after it, the stop,
+    /// or settings being saved, which may change whether it is stopped or which one it is.
     Daemon,
-    /// The daemon is dealt with; waiting for launch at login to be registered.
+    /// The daemon is dealt with; waiting for launch at login to be registered and settings
+    /// to be saved.
     Registration,
 }
 
@@ -156,10 +173,24 @@ impl AppState {
             launch_at_login,
             launch_sync: LaunchSync::Idle,
             last_error: None,
+            config_error: None,
             target: TargetId::default(),
+            settings_save: None,
             bootstrapped: false,
             quit: Quit::No,
         }
+    }
+
+    /// The settings were not loaded from their file, for this reason.
+    pub fn with_config_error(self, config_error: Option<String>) -> Self {
+        Self {
+            config_error,
+            ..self
+        }
+    }
+
+    pub fn config_error(&self) -> Option<&str> {
+        self.config_error.as_deref()
     }
 
     /// What the daemon is doing, for decisions: `None` before the first poll and while the
@@ -177,10 +208,25 @@ impl AppState {
         (self.in_flight.map(|f| f.kind)).or(self.barrier.map(|b| b.after))
     }
 
+    /// The slot is free, and stays so until a save switching the target is done: a mutation
+    /// started meanwhile would belong to the target it leaves.
+    pub fn idle(&self) -> bool {
+        self.in_flight.is_none() && !self.retargeting()
+    }
+
+    fn retargeting(&self) -> bool {
+        (self.settings_save.as_ref()).is_some_and(|save| !save.settings.same_target(&self.settings))
+    }
+
     /// A mutation of `target` may start now: it is the current target, the slot is free and
     /// the tray is not quitting (quitting owns the daemon: a start now would outlive it).
     pub fn accepts_mutation(&self, target: TargetId) -> bool {
-        target == self.target && self.in_flight.is_none() && self.quit == Quit::No
+        target == self.target && self.idle() && self.quit == Quit::No
+    }
+
+    /// Settings saved in the dialog are being written.
+    pub fn saving_settings(&self) -> bool {
+        self.settings_save.is_some()
     }
 
     /// The launch-at-login mode most recently asked for, for the settings dialog.
@@ -222,17 +268,19 @@ pub enum Event {
     /// The poller has stopped (its thread ended, or can no longer be reached), for this
     /// reason: no observation will come again.
     PollerStopped(String),
-    /// The settings dialog was saved.
-    SettingsSaved {
+    /// The settings dialog asks to save these.
+    SaveSettings {
         settings: Settings,
         launch_at_login: LaunchAtLogin,
     },
+    /// The settings being saved are on disk, naming this daemon; or why they are not.
+    SettingsPersisted(Result<Cli, String>),
     /// What is registered now, after an attempt to change it; `None` if that could not
     /// be read back.
     LaunchAtLoginChanged(Option<LaunchAtLogin>),
     /// The tray icon itself was clicked (not its menu).
     TrayClicked,
-    /// A background step (opening a dialog, saving settings) failed.
+    /// A background step (opening a dialog, say) failed.
     Failed(String),
     Terminate,
 }
@@ -250,14 +298,21 @@ pub enum Effect {
     Open(Dialog),
     /// Poll the daemon now, tagging the observation with this revision.
     Poll(Revision),
-    /// Make the poller use the CLI path, home and interval from these settings,
-    /// tagging its polls with the target.
-    Reconfigure(Settings, TargetId),
-    Persist(Settings),
-    /// The settings were accepted: close their dialog.
+    /// Check that the settings name a daemon, then write them, on a worker that reports
+    /// `Event::SettingsPersisted` either way.
+    PersistSettings(Settings),
+    /// Observe another daemon through `cli`, every `interval`, tagging polls with `target`.
+    Reconfigure {
+        cli: Cli,
+        interval: Duration,
+        target: TargetId,
+    },
+    /// Go on observing the same daemon, every so often.
+    SetPollInterval(Duration),
+    /// The settings were saved: close their dialog.
     CloseSettings,
-    /// The settings were refused, for this reason: their dialog stays open and says so.
-    RefuseSettings(&'static str),
+    /// The settings were not saved, for this reason: their dialog stays open and says so.
+    RefuseSettings(String),
     /// Register the mode with the OS on a worker thread (it may wait for a UAC prompt).
     SetLaunchAtLogin(LaunchAtLogin),
     Exit,
@@ -304,10 +359,11 @@ pub fn update(state: &AppState, event: Event) -> (AppState, Vec<Effect>) {
             bootstrap(&mut next, &mut effects);
             settle_daemon(&mut next, &mut effects);
         }
-        Event::SettingsSaved {
+        Event::SaveSettings {
             settings,
             launch_at_login,
         } => save_settings(&mut next, &mut effects, settings, launch_at_login),
+        Event::SettingsPersisted(outcome) => settings_persisted(&mut next, &mut effects, outcome),
         Event::LaunchAtLoginChanged(readback) => {
             // Unreadable, nothing is known: the last mode read may be gone, so the next save
             // is registered whatever it is.
@@ -323,7 +379,7 @@ pub fn update(state: &AppState, event: Event) -> (AppState, Vec<Effect>) {
                 register(&mut next, &mut effects, queued);
             }
             if next.quit == Quit::Registration {
-                exit_when_registered(&next, &mut effects);
+                exit_when_settled(&next, &mut effects);
             }
         }
         Event::TrayClicked => {
@@ -339,7 +395,7 @@ pub fn update(state: &AppState, event: Event) -> (AppState, Vec<Effect>) {
 
 /// What a left-click on the tray icon does: the most useful next step for the daemon's state.
 pub fn primary_action(state: &AppState) -> Option<Action> {
-    match state.current().filter(|_| state.in_flight.is_none())? {
+    match state.current().filter(|_| state.idle())? {
         Snapshot::Known(daemon) if daemon.web_ui_url().is_some() => Some(Action::OpenWebUi),
         Snapshot::Known(Daemon {
             state: State::Stopped,
@@ -409,7 +465,7 @@ fn finished(
 
 /// Auto-start, once: on the first current observation with nothing running.
 fn bootstrap(next: &mut AppState, effects: &mut Vec<Effect>) {
-    if next.bootstrapped || next.in_flight.is_some() {
+    if next.bootstrapped || !next.idle() {
         return;
     }
     let Some(status) = next.observed() else {
@@ -422,34 +478,82 @@ fn bootstrap(next: &mut AppState, effects: &mut Vec<Effect>) {
     }
 }
 
+/// Admits a save from the settings dialog. Nothing changes until the worker has it on disk.
 fn save_settings(
     next: &mut AppState,
     effects: &mut Vec<Effect>,
     settings: Settings,
     launch_at_login: LaunchAtLogin,
 ) {
-    let retarget =
-        (&settings.cli_path, &settings.home) != (&next.settings.cli_path, &next.settings.home);
-    if retarget {
-        if next.in_flight.is_some() || next.quit != Quit::No {
-            // The running command, or the shutdown, belongs to this target: switching now
-            // would let its completion act on the next one. The dialog keeps the refusal in
-            // view, where the completion cannot clear it as it would the menu's error.
-            effects.push(Effect::RefuseSettings(RETARGET_REFUSED));
-            return;
-        }
-        // Everything known about the previous target goes with it; its dialogs close.
+    // The dialog's Save is disabled meanwhile: only a click queued before that gets here.
+    if next.settings_save.is_some() {
+        return;
+    }
+    if !settings.same_target(&next.settings) && (next.in_flight.is_some() || next.quit != Quit::No)
+    {
+        // The running command, or the shutdown, belongs to this target: switching now
+        // would let its completion act on the next one. The dialog keeps the refusal in
+        // view, where the completion cannot clear it as it would the menu's error.
+        effects.push(Effect::RefuseSettings(RETARGET_REFUSED.into()));
+        return;
+    }
+    effects.push(Effect::PersistSettings(settings.clone()));
+    next.settings_save = Some(SettingsSave {
+        settings,
+        launch_at_login,
+    });
+}
+
+/// The save is done: applied if it reached the disk, else dropped with the reason shown.
+fn settings_persisted(
+    next: &mut AppState,
+    effects: &mut Vec<Effect>,
+    outcome: Result<Cli, String>,
+) {
+    let Some(save) = next.settings_save.take() else {
+        return;
+    };
+    match outcome {
+        Ok(cli) => apply_settings(next, effects, save, cli),
+        Err(reason) => effects.push(Effect::RefuseSettings(reason)),
+    }
+    // What waited for the save goes on: the start-up check, and quitting.
+    bootstrap(next, effects);
+    match next.quit {
+        Quit::No => {}
+        Quit::Daemon => settle_daemon(next, effects),
+        Quit::Registration => exit_when_settled(next, effects),
+    }
+}
+
+/// Saved settings take effect. Only what changed reaches the poller: a new daemon replaces
+/// its observer and watcher; a new interval keeps them.
+fn apply_settings(next: &mut AppState, effects: &mut Vec<Effect>, save: SettingsSave, cli: Cli) {
+    let SettingsSave {
+        settings,
+        launch_at_login,
+    } = save;
+    let previous = std::mem::replace(&mut next.settings, settings);
+    let interval = next.settings.poll_interval;
+    // The file is whole again.
+    next.config_error = None;
+    effects.push(Effect::CloseSettings);
+    if !next.settings.same_target(&previous) {
+        // Admitted with the slot free and the tray not quitting, and the slot has stayed
+        // free since. Everything known about the previous target goes with it; its
+        // dialogs close.
         next.target = next.target.next();
         next.snapshot = None;
         next.barrier = None;
         next.last_error = None;
+        effects.push(Effect::Reconfigure {
+            cli,
+            interval: interval.duration(),
+            target: next.target,
+        });
+    } else if interval != previous.poll_interval {
+        effects.push(Effect::SetPollInterval(interval.duration()));
     }
-    next.settings = settings.clone();
-    effects.extend([
-        Effect::CloseSettings,
-        Effect::Persist(settings.clone()),
-        Effect::Reconfigure(settings, next.target),
-    ]);
     match &mut next.launch_sync {
         LaunchSync::Applying { target, queued } => {
             *queued = (launch_at_login != *target).then_some(launch_at_login);
@@ -477,10 +581,12 @@ fn begin_quit(next: &mut AppState, effects: &mut Vec<Effect>) {
 }
 
 /// While quitting, deals with the daemon once nothing runs (stopping concurrently would race
-/// with it): stops it if configured to and a current observation says it may be up, else
-/// lets the tray exit. Called again by whatever it waits for: `Mutated` or `Polled`.
+/// with it) and no settings are being saved (they decide whether to stop it, and which one):
+/// stops it if configured to and a current observation says it may be up, else lets the
+/// tray exit. Called again by whatever it waits for: `Mutated`, `Polled` or
+/// `SettingsPersisted`.
 fn settle_daemon(next: &mut AppState, effects: &mut Vec<Effect>) {
-    if next.quit != Quit::Daemon || next.in_flight.is_some() {
+    if next.quit != Quit::Daemon || !next.idle() || next.saving_settings() {
         return;
     }
     if !next.settings.auto_stop_daemon {
@@ -499,11 +605,12 @@ fn settle_daemon(next: &mut AppState, effects: &mut Vec<Effect>) {
 /// The daemon needs nothing more before the tray exits.
 fn daemon_done(next: &mut AppState, effects: &mut Vec<Effect>) {
     next.quit = Quit::Registration;
-    exit_when_registered(next, effects);
+    exit_when_settled(next, effects);
 }
 
-fn exit_when_registered(next: &AppState, effects: &mut Vec<Effect>) {
-    if next.launch_sync == LaunchSync::Idle {
+/// Exits once launch at login is registered and the settings being saved are on disk.
+fn exit_when_settled(next: &AppState, effects: &mut Vec<Effect>) {
+    if next.launch_sync == LaunchSync::Idle && next.settings_save.is_none() {
         effects.push(Effect::Exit);
     }
 }
@@ -606,17 +713,52 @@ mod tests {
         )
     }
 
-    fn retarget(state: &AppState, home: &str) -> (AppState, Vec<Effect>) {
+    fn cli_of(settings: &Settings) -> Cli {
+        Cli::new(settings).unwrap()
+    }
+
+    /// The settings dialog asks to save.
+    fn ask_save(
+        state: &AppState,
+        settings: Settings,
+        mode: LaunchAtLogin,
+    ) -> (AppState, Vec<Effect>) {
         update(
             state,
-            Event::SettingsSaved {
-                settings: Settings {
-                    home: Some(home.into()),
-                    ..state.settings.clone()
-                },
-                launch_at_login: LaunchAtLogin::Off,
+            Event::SaveSettings {
+                settings,
+                launch_at_login: mode,
             },
         )
+    }
+
+    /// The settings worker reports: `Ok` with the CLI of the settings it was given.
+    fn written(state: &AppState, outcome: Result<(), &str>) -> (AppState, Vec<Effect>) {
+        let save = state.settings_save.as_ref().expect("a settings save");
+        let outcome = outcome
+            .map(|()| cli_of(&save.settings))
+            .map_err(String::from);
+        update(state, Event::SettingsPersisted(outcome))
+    }
+
+    /// The dialog saves and, if `update` admits it, the worker writes the settings.
+    fn save(state: &AppState, settings: Settings, mode: LaunchAtLogin) -> (AppState, Vec<Effect>) {
+        let (s, fx) = ask_save(state, settings.clone(), mode);
+        if fx != [Effect::PersistSettings(settings)] {
+            return (s, fx);
+        }
+        written(&s, Ok(()))
+    }
+
+    fn elsewhere(state: &AppState, home: &str) -> Settings {
+        Settings {
+            home: Some(home.into()),
+            ..state.settings.clone()
+        }
+    }
+
+    fn retarget(state: &AppState, home: &str) -> (AppState, Vec<Effect>) {
+        save(state, elsewhere(state, home), LaunchAtLogin::Off)
     }
 
     #[test]
@@ -681,38 +823,253 @@ mod tests {
         assert_eq!(fx, [Effect::Exit]);
     }
 
+    fn every(secs: &str) -> crate::config::PollInterval {
+        secs.parse().unwrap()
+    }
+
+    /// Settings apply only once they are on disk; registering launch at login waits too.
     #[test]
-    fn saving_settings_applies_persists_and_reconfigures() {
+    fn saved_settings_apply_once_written() {
         let new = Settings {
             auto_stop_daemon: false,
-            poll_interval_secs: 9,
+            poll_interval: every("9"),
             ..Settings::default()
         };
-        let event = Event::SettingsSaved {
-            settings: new.clone(),
-            launch_at_login: LaunchAtLogin::User,
-        };
-        let (s, fx) = update(&state(Settings::default()), event);
-        assert_eq!(s.settings, new);
+        let before = running();
+        let (s, fx) = ask_save(&before, new.clone(), LaunchAtLogin::User);
+        assert_eq!(fx, [Effect::PersistSettings(new.clone())]);
+        assert_eq!(s.settings, before.settings, "not yet");
+        assert!(s.saving_settings());
+        assert!(s.accepts_mutation(A), "the same daemon: mutations go on");
+
+        let (s, fx) = written(&s, Ok(()));
         assert_eq!(
             fx,
             [
                 Effect::CloseSettings,
-                Effect::Persist(new.clone()),
-                Effect::Reconfigure(new, A),
+                Effect::SetPollInterval(Duration::from_secs(9)),
                 Effect::SetLaunchAtLogin(LaunchAtLogin::User)
             ]
         );
+        assert_eq!((&s.settings, s.saving_settings()), (&new, false));
+    }
+
+    /// Nothing changes when they cannot be resolved or written; the dialog says why.
+    #[test]
+    fn settings_that_cannot_be_written_change_nothing() {
+        let before = running();
+        let new = Settings {
+            auto_start_daemon: false,
+            ..elsewhere(&before, "/elsewhere")
+        };
+        let (s, _) = ask_save(&before, new, LaunchAtLogin::Admin);
+        let (s, fx) = written(&s, Err("cannot write config.toml"));
+        assert_eq!(
+            fx,
+            [Effect::RefuseSettings("cannot write config.toml".into())]
+        );
+        assert_eq!(s, before, "no registration, no switch, nothing pending");
+    }
+
+    #[test]
+    fn one_settings_save_at_a_time() {
+        let (s, _) = ask_save(&running(), Settings::fail_safe(), LaunchAtLogin::Off);
+        let (next, fx) = ask_save(&s, Settings::default(), LaunchAtLogin::User);
+        assert_eq!(
+            (&next, fx),
+            (&s, vec![]),
+            "a click queued before Save was disabled"
+        );
+        let (s, _) = written(&s, Ok(()));
+        assert_eq!(s.settings, Settings::fail_safe());
+        let (next, fx) = update(&s, Event::SettingsPersisted(Err("late".into())));
+        assert_eq!((next, fx), (s, vec![]), "no save to report on");
+    }
+
+    /// Preferences leave the poller alone; a new interval keeps observing the same daemon;
+    /// only a new CLI or home replaces what it observes.
+    #[test]
+    fn only_what_changed_reaches_the_poller() {
+        let s = running();
+        let prefs = Settings {
+            auto_start_daemon: false,
+            auto_stop_daemon: false,
+            ..s.settings.clone()
+        };
+        let (s, fx) = save(&s, prefs, LaunchAtLogin::Off);
+        assert_eq!(fx, [Effect::CloseSettings]);
+        assert_eq!((s.target, s.observed()), (A, Some(Status::Running)));
+
+        let slower = Settings {
+            poll_interval: every("60"),
+            ..s.settings.clone()
+        };
+        let (s, fx) = save(&s, slower, LaunchAtLogin::Off);
+        assert_eq!(
+            fx,
+            [
+                Effect::CloseSettings,
+                Effect::SetPollInterval(Duration::from_secs(60))
+            ]
+        );
+        assert_eq!((s.target, s.observed()), (A, Some(Status::Running)));
+
+        let moved = Settings {
+            cli_path: Some("/opt/paseo".into()),
+            ..s.settings.clone()
+        };
+        let (s, fx) = save(&s, moved.clone(), LaunchAtLogin::Off);
+        assert_eq!(
+            fx,
+            [
+                Effect::CloseSettings,
+                Effect::Reconfigure {
+                    cli: cli_of(&moved),
+                    interval: Duration::from_secs(60),
+                    target: B
+                }
+            ]
+        );
+        assert_eq!((s.target, &s.snapshot), (B, &None));
+    }
+
+    /// A save that switches daemons holds the slot off for its target until it is done:
+    /// a mutation started meanwhile would belong to the daemon left behind.
+    #[test]
+    fn a_target_switch_being_written_holds_off_mutations() {
+        let (s, fx) = ask_save(&running(), elsewhere(&running(), "/b"), LaunchAtLogin::Off);
+        assert!(matches!(fx[..], [Effect::PersistSettings(_)]));
+        assert!(!s.accepts_mutation(A));
+        assert_eq!(update(&s, Event::Chose(Action::Restart)).1, []);
+        assert_eq!(ask(&s, A, Mutation::SavePassword(password())).1, []);
+        assert_eq!(update(&s, Event::TrayClicked).1, []);
+
+        let (b, _) = written(&s, Ok(()));
+        assert!(b.accepts_mutation(B));
+        let (a, _) = written(&s, Err("nope"));
+        assert!(a.accepts_mutation(A), "free again for A");
+    }
+
+    #[test]
+    fn autostart_waits_for_a_target_switch_being_written() {
+        let s = state(Settings::default());
+        let (s, _) = ask_save(&s, elsewhere(&s, "/b"), LaunchAtLogin::Off);
+        let (s, fx) = update(&s, polled(Status::Stopped));
+        assert_eq!(fx, [], "that is A, which may be left");
+        let (_, fx) = written(&s, Err("nope"));
+        assert_eq!(
+            fx,
+            [Effect::RefuseSettings("nope".into()), run(C::Start)],
+            "staying on A"
+        );
+    }
+
+    /// Quitting waits for the save: a switch decides which daemon to stop, and any save is
+    /// reported before the tray exits.
+    #[test]
+    fn quit_waits_for_settings_being_written() {
+        let (s, _) = ask_save(&running(), elsewhere(&running(), "/b"), LaunchAtLogin::Off);
+        let (s, fx) = update(&s, Event::Terminate);
+        assert_eq!(fx, [], "no stop of A while switching away from it");
+        let (_, fx) = written(&s, Err("nope"));
+        assert_eq!(fx, [Effect::RefuseSettings("nope".into()), run(C::Stop)]);
+        // Switched: nothing of B is known to be up.
+        let (_, fx) = written(&s, Ok(()));
+        assert!(matches!(
+            fx[..],
+            [
+                Effect::CloseSettings,
+                Effect::Reconfigure { target: B, .. },
+                Effect::Exit
+            ]
+        ));
+
+        let keep = Settings {
+            auto_stop_daemon: false,
+            ..Settings::default()
+        };
+        let (s, _) = update(&state(keep.clone()), polled(Status::Running));
+        let (s, _) = ask_save(&s, keep, LaunchAtLogin::Off);
+        let (s, fx) = update(&s, Event::Terminate);
+        assert_eq!(fx, [], "the save is still being written");
+        assert_eq!(written(&s, Ok(())).1, [Effect::CloseSettings, Effect::Exit]);
+    }
+
+    /// Quitting decides on the auto-stop the save leaves in place: the new one once it is
+    /// written, the old one if it is not.
+    #[test]
+    fn quit_stops_the_daemon_as_the_settings_being_saved_end_up() {
+        for (before, after) in [(true, false), (false, true)] {
+            let old = Settings {
+                auto_stop_daemon: before,
+                ..Settings::default()
+            };
+            let new = Settings {
+                auto_stop_daemon: after,
+                ..old.clone()
+            };
+            let (s, _) = update(&state(old), polled(Status::Running));
+            let (s, _) = ask_save(&s, new, LaunchAtLogin::Off);
+            let (s, fx) = update(&s, Event::Terminate);
+            assert_eq!(fx, [], "{before} -> {after}: waits for the save");
+
+            let stop_or_exit = |stop| if stop { run(C::Stop) } else { Effect::Exit };
+            let (_, fx) = written(&s, Ok(()));
+            assert_eq!(
+                fx,
+                [Effect::CloseSettings, stop_or_exit(after)],
+                "{before} -> {after}"
+            );
+            let (_, fx) = written(&s, Err("nope"));
+            assert_eq!(
+                fx,
+                [Effect::RefuseSettings("nope".into()), stop_or_exit(before)],
+                "{before} -> {after}, not written"
+            );
+        }
+    }
+
+    /// Waiting for a save is quitting's business: one that keeps the daemon holds no
+    /// mutation off.
+    #[test]
+    fn a_preference_save_leaves_mutations_alone() {
+        let (s, _) = ask_save(&running(), Settings::fail_safe(), LaunchAtLogin::Off);
+        assert_eq!(
+            update(&s, Event::Chose(Action::Restart)).1,
+            [run(C::Restart)]
+        );
+    }
+
+    /// Saving fixes a broken settings file, so its error goes; a mutation's error is
+    /// another matter and stays.
+    #[test]
+    fn a_saved_file_clears_the_startup_error_but_not_a_mutations() {
+        let broken = "settings not loaded: parsing config.toml".to_owned();
+        let s = AppState::new(Settings::fail_safe(), Some(LaunchAtLogin::Off))
+            .with_config_error(Some(broken.clone()));
+        let (s, _) = update(&s, polled(Status::Running));
+        assert_eq!(crate::view::view(&s).error_line, format!("Error: {broken}"));
+
+        let (s, _) = ask_save(&s, Settings::default(), LaunchAtLogin::Off);
+        let (s, _) = update(&s, Event::Chose(Action::Restart));
+        assert_eq!(
+            s.config_error(),
+            Some(&*broken),
+            "a mutation does not fix the file"
+        );
+        let (s, _) = done(&s, Some("restart failed"));
+        let (s, _) = written(&s, Err("disk full"));
+        assert_eq!(s.config_error(), Some(&*broken), "nor does a failed save");
+
+        let (s, _) = save(&s, Settings::default(), LaunchAtLogin::Off);
+        assert_eq!(s.config_error(), None);
+        assert_eq!(s.last_error.as_deref(), Some("restart failed"));
+        let (s, _) = update(&s, fresh(&s, Status::Running));
+        assert_eq!(crate::view::view(&s).error_line, "Error: restart failed");
     }
 
     fn saved(state: &AppState, mode: LaunchAtLogin) -> (AppState, Vec<Effect>) {
-        update(
-            state,
-            Event::SettingsSaved {
-                settings: state.settings.clone(),
-                launch_at_login: mode,
-            },
-        )
+        save(state, state.settings.clone(), mode)
     }
 
     fn registrations(fx: &[Effect]) -> Vec<LaunchAtLogin> {
@@ -1151,7 +1508,7 @@ mod tests {
         let (s, fx) = retarget(&s, "/elsewhere");
         assert_eq!(
             fx,
-            [Effect::RefuseSettings(RETARGET_REFUSED)],
+            [Effect::RefuseSettings(RETARGET_REFUSED.into())],
             "the dialog stays open; nothing persisted or reconfigured"
         );
         assert_eq!((s.target, s.settings.home.clone()), (A, None));
@@ -1177,7 +1534,7 @@ mod tests {
         let (s, fx) = retarget(&s, "/elsewhere");
         assert_eq!(
             (s.target, fx),
-            (A, vec![Effect::RefuseSettings(RETARGET_REFUSED)])
+            (A, vec![Effect::RefuseSettings(RETARGET_REFUSED.into())])
         );
     }
 
@@ -1255,7 +1612,11 @@ mod tests {
         let (s, _) = update(&running(), Event::Chose(Action::Reload));
         let (s, _) = done(&s, Some("reload failed"));
         let (s, fx) = retarget(&s, "/elsewhere");
-        assert!(fx.contains(&Effect::Reconfigure(s.settings.clone(), B)));
+        assert!(fx.contains(&Effect::Reconfigure {
+            cli: cli_of(&s.settings),
+            interval: s.settings.poll_interval.duration(),
+            target: B
+        }));
         assert_eq!(s.target, B);
         assert_eq!((&s.snapshot, s.activity()), (&None, None));
         assert_eq!(s.last_error, None);

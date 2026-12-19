@@ -4,15 +4,15 @@
 
 use crate::{
     actions::{self, Dialog},
-    autostart,
+    autostart::{self, LaunchAtLogin},
     cli::Cli,
-    config,
+    config::{self, Settings},
     daemon::{self, Observer, Snapshot},
     daemon_config,
     dialogs::{self, Bound, DaemonWindow, PairWindow, PasswordWindow},
     icon::{self, Tone},
     password,
-    state::{update, AppState, Effect, Event, Mutation, MutationKind, Revision, TargetId},
+    state::{update, AppState, Effect, Event, Mutation, Revision, TargetId},
     view::{self, View},
     watch::Watcher,
     SettingsDialog, Tray,
@@ -47,8 +47,10 @@ enum PollMsg {
     Wake,
     /// `update` asks for an observation that begins after this request.
     Fresh(Revision),
-    /// A new target: the settings' CLI and home (or why they name none) and interval.
-    Reconfigure(Result<Cli, String>, Duration, TargetId),
+    /// A new target, observed through this CLI, every so often.
+    Reconfigure(Cli, Duration, TargetId),
+    /// The same target, observed every so often.
+    SetInterval(Duration),
 }
 
 /// Dialog windows must stay alive while open; opening a dialog again replaces it.
@@ -65,6 +67,9 @@ impl Dialogs {
         sync(&mut self.password, state);
         sync(&mut self.pair, state);
         sync(&mut self.daemon, state);
+        if let Some(settings) = &self.settings {
+            settings.set_saving(state.saving_settings());
+        }
     }
 }
 
@@ -92,8 +97,8 @@ fn bound<D: Bound>(slot: &Option<D>, target: TargetId) -> Option<&D> {
 
 struct App {
     state: AppState,
-    /// The paseo program and daemon home for `state.target`, or why the settings name none.
-    cli: Result<Cli, String>,
+    /// The paseo program and daemon home for `state.target`.
+    cli: Cli,
     tray: Tray,
     /// What the tray currently shows, so only changed properties are converted and set.
     rendered: Option<View>,
@@ -103,13 +108,16 @@ struct App {
 }
 
 pub fn run() -> Result<()> {
-    let settings = config::load();
+    let config::Loaded { settings, error } = config::load();
+    if let Some(e) = &error {
+        eprintln!("paseo-tray: {e}");
+    }
     let cli = Cli::new(&settings)?;
     // Unreadable, it is unknown rather than off: whatever Settings saves is registered.
     let launch_at_login = autostart::current()
         .inspect_err(|e| eprintln!("paseo-tray: cannot read launch at login: {e:#}"))
         .ok();
-    let state = AppState::new(settings, launch_at_login);
+    let state = AppState::new(settings, launch_at_login).with_config_error(error);
 
     let tray = Tray::new()?;
     tray.on_choose(|id| {
@@ -120,11 +128,15 @@ pub fn run() -> Result<()> {
     tray.on_tray_clicked(|| {
         let _ = send(Event::TrayClicked);
     });
-    let poller = spawn_poller(cli.clone(), state.settings.poll_interval(), state.target);
+    let poller = spawn_poller(
+        cli.clone(),
+        state.settings.poll_interval.duration(),
+        state.target,
+    );
 
     let mut app = App {
         state,
-        cli: Ok(cli),
+        cli,
         tray,
         rendered: None,
         icons: HashMap::new(),
@@ -169,10 +181,10 @@ impl App {
         match effect {
             Effect::Mutate { target, mutation } => self.mutate(target, mutation),
             Effect::OpenExternal(external) => {
-                let cli = self.cli();
+                let cli = self.cli.clone();
                 let snapshot = self.state.snapshot.clone();
                 thread::spawn(move || {
-                    if let Err(e) = cli.and_then(|cli| external.open(&cli, snapshot.as_ref())) {
+                    if let Err(e) = external.open(&cli, snapshot.as_ref()) {
                         fail(format!("{e:#}"));
                     }
                 });
@@ -183,29 +195,42 @@ impl App {
                 }
             }
             Effect::Poll(revision) => self.tell_poller(PollMsg::Fresh(revision)),
-            Effect::Reconfigure(settings, target) => {
-                let cli = Cli::new(&settings).map_err(|e| format!("cannot apply settings: {e:#}"));
-                if let Err(e) = &cli {
-                    fail(e.clone());
-                }
+            Effect::PersistSettings(settings) => {
+                let completion =
+                    Completion::new("Saving settings".into(), Event::SettingsPersisted);
+                thread::spawn(move || completion.report(persist(&settings)));
+            }
+            Effect::Reconfigure {
+                cli,
+                interval,
+                target,
+            } => {
                 self.cli = cli.clone();
-                self.tell_poller(PollMsg::Reconfigure(cli, settings.poll_interval(), target));
+                self.tell_poller(PollMsg::Reconfigure(cli, interval, target));
             }
-            Effect::Persist(settings) => {
-                if let Err(e) = config::save(&settings) {
-                    fail(format!("cannot save settings: {e:#}"));
-                }
-            }
+            Effect::SetPollInterval(interval) => self.tell_poller(PollMsg::SetInterval(interval)),
             Effect::CloseSettings => {
                 if let Some(dialog) = self.dialogs.settings.take() {
                     let _ = dialog.hide();
                 }
             }
+            // Closed while saving, the dialog is hidden but kept: the menu shows the reason.
             Effect::RefuseSettings(reason) => match &self.dialogs.settings {
                 Some(dialog) if dialog.window().is_visible() => dialog.set_message(reason.into()),
-                _ => fail(reason.into()),
+                _ => fail(reason),
             },
             Effect::SetLaunchAtLogin(mode) => {
+                // Reports what is registered (`None` if unreadable); cut off, the change may
+                // have gone anywhere, so that is unknown too.
+                let completion = Completion::new(
+                    "Changing launch at login".into(),
+                    |registered: Result<Option<LaunchAtLogin>, String>| {
+                        Event::LaunchAtLoginChanged(registered.unwrap_or_else(|lost| {
+                            fail(lost);
+                            None
+                        }))
+                    },
+                );
                 thread::spawn(move || {
                     let changed = autostart::set(mode);
                     let registered = autostart::current();
@@ -215,7 +240,7 @@ impl App {
                         (Ok(()), Err(e)) => fail(format!("cannot read launch at login: {e:#}")),
                         (Ok(()), Ok(_)) => {}
                     }
-                    let _ = send(Event::LaunchAtLoginChanged(registered.ok()));
+                    completion.report(Ok(registered.ok()));
                 });
             }
             Effect::Exit => {
@@ -233,57 +258,59 @@ impl App {
         }
     }
 
-    fn cli(&self) -> Result<Cli> {
-        self.cli.clone().map_err(anyhow::Error::msg)
-    }
-
     /// Runs a mutation on a worker. The dialog of its target, if one is still open, shows
     /// the outcome; the completion goes to `update` regardless, after it, so the dialog
     /// shows the outcome before the slot is released.
     fn mutate(&self, target: TargetId, mutation: Mutation) {
-        let completion = Completion(Some((target, mutation.kind())));
-        let cli = match &self.cli {
-            Ok(cli) => cli.clone(),
-            Err(e) => return completion.report(Some(e.clone())),
-        };
+        let kind = mutation.kind();
+        let completion =
+            Completion::new(format!("{kind:?}"), move |outcome: Result<(), String>| {
+                Event::Mutated {
+                    target,
+                    kind,
+                    error: outcome.err(),
+                }
+            });
+        let cli = self.cli.clone();
         let describe = |e: &anyhow::Error| format!("{e:#}");
         match mutation {
             Mutation::Command(command) => {
                 thread::spawn(move || {
-                    completion.report(command.run(&cli).as_ref().err().map(describe))
+                    completion.report(command.run(&cli).map_err(|e| describe(&e)))
                 });
             }
             Mutation::SavePassword(password) => {
                 let present = bound(&self.dialogs.password, target).map(PasswordWindow::presenter);
                 thread::spawn(move || {
                     let result = password::save(&cli, &password);
-                    let error = result.as_ref().err().map(describe);
+                    let outcome = result.as_ref().map(drop).map_err(describe);
                     if let Some(present) = present {
                         present(result);
                     }
-                    completion.report(error);
+                    completion.report(outcome);
                 });
             }
             Mutation::ApplyConfig(edits) => {
                 let present = bound(&self.dialogs.daemon, target).map(DaemonWindow::presenter);
                 thread::spawn(move || {
                     let result = daemon_config::apply(&cli, &edits);
-                    let error = result.as_ref().err().map(daemon_config::Failed::message);
+                    let outcome =
+                        (result.as_ref().map(drop)).map_err(daemon_config::Failed::message);
                     if let Some(present) = present {
                         present(result);
                     }
-                    completion.report(error);
+                    completion.report(outcome);
                 });
             }
             Mutation::EnableRelay => {
                 let present = bound(&self.dialogs.pair, target).map(PairWindow::presenter);
                 thread::spawn(move || {
                     let fetched = dialogs::fetch_offer(&cli, true);
-                    let error = fetched.as_ref().err().map(describe);
+                    let outcome = fetched.as_ref().map(drop).map_err(describe);
                     if let Some(present) = present {
                         present(fetched);
                     }
-                    completion.report(error);
+                    completion.report(outcome);
                 });
             }
         }
@@ -297,22 +324,29 @@ impl App {
                 (self.state.snapshot.as_ref())
                     .and_then(daemon::Snapshot::known)
                     .context("the daemon's configuration is not available")?;
-                let window = DaemonWindow::open(self.cli()?, target, enable_web_ui)?;
+                let window = DaemonWindow::open(self.cli.clone(), target, enable_web_ui)?;
                 replace(&mut self.dialogs.daemon, window);
             }
             Dialog::Pair => {
-                let window = PairWindow::open(self.cli()?, target)?;
+                let window = PairWindow::open(self.cli.clone(), target)?;
                 replace(&mut self.dialogs.pair, window);
             }
-            Dialog::Settings => {
-                let settings = dialogs::open_settings(
-                    &self.state.settings,
-                    self.state.desired_launch_at_login(),
-                )?;
-                if let Some(old) = self.dialogs.settings.replace(settings) {
-                    let _ = old.hide();
-                }
-            }
+            Dialog::Settings => match &self.dialogs.settings {
+                // While saving, the open dialog holds what was submitted, which a failure
+                // leaves there to correct: it stays rather than give way to the settings
+                // in effect.
+                Some(dialog) if self.state.saving_settings() => dialog.show()?,
+                _ => self.open_settings()?,
+            },
+        }
+        Ok(())
+    }
+
+    fn open_settings(&mut self) -> Result<()> {
+        let settings =
+            dialogs::open_settings(&self.state.settings, self.state.desired_launch_at_login())?;
+        if let Some(old) = self.dialogs.settings.replace(settings) {
+            let _ = old.hide();
         }
         Ok(())
     }
@@ -354,34 +388,49 @@ impl App {
     }
 }
 
-/// Reports a mutation's completion exactly once: when its worker reports it, or, should
-/// the worker panic first, when dropped, so the slot (and a quit waiting on it) is never
-/// held forever.
-struct Completion(Option<(TargetId, MutationKind)>);
+/// Reports a worker's outcome to `update` exactly once: as the worker reports it, or, should
+/// the worker panic first, as a failure when dropped, so what waits on it (the mutation
+/// slot, a settings save, a quit) is never held forever.
+struct Completion<T> {
+    what: String,
+    event: Option<Report<T>>,
+}
 
-impl Completion {
-    fn report(mut self, error: Option<String>) {
-        if let Some((target, kind)) = self.0.take() {
-            let _ = send(Event::Mutated {
-                target,
-                kind,
-                error,
-            });
+/// Turns a worker's outcome into the event `update` hears.
+type Report<T> = Box<dyn FnOnce(Result<T, String>) -> Event + Send>;
+
+impl<T> Completion<T> {
+    fn new(what: String, event: impl FnOnce(Result<T, String>) -> Event + Send + 'static) -> Self {
+        Completion {
+            what,
+            event: Some(Box::new(event)),
+        }
+    }
+
+    fn report(mut self, outcome: Result<T, String>) {
+        self.deliver(outcome);
+    }
+
+    fn deliver(&mut self, outcome: Result<T, String>) {
+        if let Some(event) = self.event.take() {
+            let _ = send(event(outcome));
         }
     }
 }
 
-impl Drop for Completion {
+impl<T> Drop for Completion<T> {
     fn drop(&mut self) {
-        if let Some((target, kind)) = self.0.take() {
-            let error = Some(format!("{kind:?} stopped before reporting its outcome"));
-            let _ = send(Event::Mutated {
-                target,
-                kind,
-                error,
-            });
-        }
+        let lost = format!("{} stopped before reporting its outcome", self.what);
+        self.deliver(Err(lost));
     }
+}
+
+/// Settings go to disk only if they name a daemon the tray can use: what they name is
+/// resolved first, and is what the tray then uses.
+fn persist(settings: &Settings) -> Result<Cli, String> {
+    let cli = Cli::new(settings).map_err(|e| format!("Nothing was saved: {e:#}"))?;
+    config::save(settings).map_err(|e| format!("Cannot save settings: {e:#}"))?;
+    Ok(cli)
 }
 
 /// Reports a background failure in the menu (and on stderr).
@@ -391,7 +440,8 @@ fn fail(message: String) {
 }
 
 /// Polls on an interval and whenever the watcher sees the daemon's files change.
-/// `PollMsg::Fresh` polls immediately; `Reconfigure` swaps the target and interval.
+/// `PollMsg::Fresh` polls immediately; `Reconfigure` swaps the target and interval, and
+/// `SetInterval` the interval alone, keeping the target's observer and watcher.
 /// Each observation is tagged with the target and the newest revision received before it
 /// began.
 fn spawn_poller(cli: Cli, mut interval: Duration, mut target: TargetId) -> Sender<PollMsg> {
@@ -400,14 +450,10 @@ fn spawn_poller(cli: Cli, mut interval: Duration, mut target: TargetId) -> Sende
     thread::spawn(move || {
         let inbox = Inbox(Some(rx));
         let rx = inbox.receiver();
-        // Settings that name no daemon make every observation unavailable, for that reason.
-        let mut subject: Result<Watched, String> = Ok(Watched::new(cli));
+        let mut watched = Watched::new(cli);
         let mut revision = Revision::default();
         loop {
-            let snapshot = match &mut subject {
-                Ok(watched) => watched.observe(&wake),
-                Err(reason) => Snapshot::Unavailable(reason.clone()),
-            };
+            let snapshot = watched.observe(&wake);
             if send(Event::Polled {
                 target,
                 revision,
@@ -424,9 +470,9 @@ fn spawn_poller(cli: Cli, mut interval: Duration, mut target: TargetId) -> Sende
                     PollMsg::Wake => {}
                     PollMsg::Fresh(asked) => revision = revision.max(asked),
                     PollMsg::Reconfigure(cli, new_interval, new_target) => {
-                        (subject, interval, target) =
-                            (cli.map(Watched::new), new_interval, new_target);
+                        (watched, interval, target) = (Watched::new(cli), new_interval, new_target);
                     }
+                    PollMsg::SetInterval(new_interval) => interval = new_interval,
                 }
             }
         }

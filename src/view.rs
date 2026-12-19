@@ -34,15 +34,17 @@ pub struct View {
 pub fn view(state: &AppState) -> View {
     let status = status(state);
     let daemon = state.snapshot.as_ref().and_then(Snapshot::known);
-    let idle = state.in_flight.is_none();
+    let idle = state.idle();
     // Controls follow a current observation; what is merely shown may be the last one seen.
     let observed = state.observed();
     let seen = state.snapshot.as_ref().map(Snapshot::status);
     let live = idle && observed == Some(Status::Running);
-    let error = state.last_error.as_ref().or(match &state.snapshot {
-        Some(Snapshot::Unavailable(reason)) => Some(reason),
-        _ => None,
-    });
+    let error = (state.last_error.as_deref())
+        .or(state.config_error())
+        .or(match &state.snapshot {
+            Some(Snapshot::Unavailable(reason)) => Some(reason),
+            _ => None,
+        });
 
     View {
         status_line: format!("{} Status: {}", Tone::of(status).dot(), status.label()),

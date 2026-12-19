@@ -9,10 +9,10 @@
 //! `local-credential.ts`.
 
 use crate::rpc::{Endpoint, OwnerEndpoint};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
     fmt, fs,
     io::ErrorKind,
@@ -56,6 +56,17 @@ pub fn resolve(configured: Option<&Path>) -> Result<PathBuf> {
         }))
 }
 
+/// Upstream `DEFAULT_DAEMON_LISTEN` (`daemon-config-layout.ts`): `daemon.listen` while unset.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:6767";
+/// Upstream `DEFAULT_DAEMON_LOG_FILENAME`, relative to the home: `log.file.path` while unset.
+pub const DEFAULT_LOG_FILE: &str = "daemon.log";
+/// COMPAT(relayOptInDefault), upstream `config.ts` until 2027-01-31: a config that omits
+/// `daemon.relay.enabled` starts the daemon with the relay on. Homes paseo creates say
+/// `false` (`default_config`), so only an existing file reads as this.
+pub const RELAY_ENABLED_IF_OMITTED: bool = true;
+/// `features.webUi.enabled` while unset.
+pub const WEB_UI_ENABLED_IF_OMITTED: bool = false;
+
 /// What paseo writes into a home that has no `config.json` (upstream
 /// `DEFAULT_PERSISTED_CONFIG`, `persisted-config.ts`), and so what such a home reads as.
 /// Its explicit `relay.enabled: false` matters: an omitted one means "on" (see `Config`).
@@ -63,7 +74,7 @@ pub fn default_config() -> Value {
     serde_json::json!({
         "version": 1,
         "daemon": {
-            "listen": "127.0.0.1:6767",
+            "listen": DEFAULT_LISTEN,
             "cors": { "allowedOrigins": ["https://app.paseo.sh"] },
             "relay": { "enabled": false }
         },
@@ -71,28 +82,171 @@ pub fn default_config() -> Value {
     })
 }
 
-/// Reads `config.json` as `T`; a home without one reads as `default_config()`, as paseo
-/// reads it (`readPersistedConfig` with `defaultsIfMissing`). Unparseable JSON and versions
-/// other than 1 are errors, as they are for paseo itself.
-pub fn read_config<T: DeserializeOwned>(home: &Path) -> Result<T> {
-    let path = home.join(CONFIG);
-    let invalid = || format!("invalid config in {}", path.display());
-    let config: Value = match fs::read_to_string(&path) {
-        // Editors such as Notepad save a byte order mark, which paseo strips too.
-        Ok(text) => {
-            serde_json::from_str(text.trim_start_matches('\u{feff}')).with_context(invalid)?
+/// `config.json` as persisted, validated once against paseo's schema
+/// (`PersistedConfigSchema`) as far as the tray relies on it: a JSON object whose `version`
+/// is absent or 1, whose keys the tray reads have paseo's types, and whose `daemon` and
+/// `daemon.auth`, where present, are objects. Every key is kept, in its order (serde_json's
+/// `preserve_order`), unknown ones included: the tray rewrites the file only to set the
+/// password, and must not drop or reorder what it does not know. Unlike paseo it does not
+/// reject unknown keys; the daemon itself reports those when it starts.
+pub struct ConfigDocument {
+    /// Invariant: holds what `observed` was read from, and `daemon`/`daemon.auth` are
+    /// objects where present.
+    root: Map<String, Value>,
+    observed: Config,
+}
+
+impl ConfigDocument {
+    /// As paseo reads it (`readPersistedConfig` with `defaultsIfMissing`): a home without
+    /// `config.json` reads as `default_config()`; any other failure to read it is an error.
+    /// Unparseable JSON, versions other than 1 and anything else paseo's schema rejects at
+    /// the keys checked are errors, as they are for paseo itself: a wrong type, `null`
+    /// included, is never taken for "unset".
+    pub fn read(home: &Path) -> Result<Self> {
+        let path = home.join(CONFIG);
+        let invalid = || format!("invalid config in {}", path.display());
+        let root = match fs::read_to_string(&path) {
+            // Editors such as Notepad save a byte order mark; paseo strips one
+            // (`parseConfigText`).
+            Ok(text) => serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
+                .with_context(invalid)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => default_config(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let Value::Object(root) = root else {
+            bail!("{}: not a JSON object", invalid());
+        };
+        let version = root.get("version");
+        // `1.0` is 1 to JavaScript, and so to paseo's `z.literal(1)`.
+        ensure!(
+            version.is_none_or(|v| v.as_f64() == Some(1.0)),
+            "unsupported config version {} in {}; update paseo-tray",
+            version.unwrap_or(&Value::Null),
+            path.display()
+        );
+        // Also proves `daemon` and `daemon.auth` objects where present, which
+        // `set_password_hash` relies on.
+        get::<PasswordHash>(&root, "daemon.auth.password").with_context(invalid)?;
+        let observed = observe(&root, home).with_context(invalid)?;
+        Ok(ConfigDocument { root, observed })
+    }
+
+    /// The settings the tray shows; unset keys take paseo's defaults.
+    pub fn into_observed_config(self) -> Config {
+        self.observed
+    }
+
+    /// Sets `daemon.auth.password`, creating `daemon` and `daemon.auth` where missing. Every
+    /// other key stays as it is, in its place, legacy ones included. An existing `daemon` or
+    /// `daemon.auth` that is not an object, which replacing would destroy, never gets this
+    /// far: `read` refuses it.
+    pub fn set_password_hash(&mut self, hash: &PasswordHash) {
+        let mut object = &mut self.root;
+        for key in ["daemon", "auth"] {
+            object = match object.entry(key).or_insert_with(|| Map::new().into()) {
+                Value::Object(inner) => inner,
+                _ => unreachable!("`read` admits only objects at `daemon` and `daemon.auth`"),
+            };
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => default_config(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        object.insert("password".into(), hash.0.clone().into());
+    }
+
+    /// As paseo writes it: `JSON.stringify(config, null, 2)` and a newline.
+    pub fn to_pretty_json(&self) -> String {
+        let text = serde_json::to_string_pretty(&self.root)
+            .expect("a JSON value always serializes to a string");
+        format!("{text}\n")
+    }
+
+    /// The whole document, for readers that interpret keys of their own (`daemon_config`).
+    pub fn into_value(self) -> Value {
+        Value::Object(self.root)
+    }
+}
+
+/// Never printed whole: the document holds the password hash.
+impl fmt::Debug for ConfigDocument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigDocument")
+            .field("observed", &self.observed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The observed keys of `root`, held to paseo's schema: `daemon.listen` an optional
+/// string, `daemon.relay.enabled` and `features.webUi.enabled` optional booleans,
+/// `log.file.path` an optional non-empty string.
+fn observe(root: &Map<String, Value>, home: &Path) -> Result<Config> {
+    let listen: String = get(root, "daemon.listen")?.unwrap_or_else(|| DEFAULT_LISTEN.into());
+    // Upstream `getMainListenAddress`: a TCP list's first entry is the main address.
+    let main = if Endpoint::is_socket(&listen) {
+        listen
+    } else {
+        listen.split(',').next().unwrap_or_default().trim().into()
     };
-    let version = config.get("version");
-    ensure!(
-        version.is_none_or(|v| *v == 1),
-        "unsupported config version {} in {}; update paseo-tray",
-        version.unwrap_or(&Value::Null),
-        path.display()
-    );
-    serde_json::from_value(config).with_context(invalid)
+    let log_file: String = get(root, "log.file.path")?.unwrap_or_else(|| DEFAULT_LOG_FILE.into());
+    ensure!(!log_file.is_empty(), "`log.file.path` is empty");
+    Ok(Config {
+        listen: main,
+        relay_enabled: get(root, "daemon.relay.enabled")?.unwrap_or(RELAY_ENABLED_IF_OMITTED),
+        web_ui_enabled: get(root, "features.webUi.enabled")?.unwrap_or(WEB_UI_ENABLED_IF_OMITTED),
+        log_path: home.join(log_file),
+    })
+}
+
+/// The value at the dotted `path` as a `T`; `None` if it or an object on the way is absent.
+/// An object on the way that is something else, and a value that is not a `T`, are errors.
+fn get<T: DeserializeOwned>(root: &Map<String, Value>, path: &str) -> Result<Option<T>> {
+    let mut object = root;
+    for (end, _) in path.match_indices('.') {
+        let parent = &path[..end];
+        let key = parent.rsplit_once('.').map_or(parent, |(_, key)| key);
+        object = match object.get(key) {
+            None => return Ok(None),
+            Some(Value::Object(inner)) => inner,
+            Some(_) => bail!("`{parent}` is not an object"),
+        };
+    }
+    let key = path.rsplit_once('.').map_or(path, |(_, key)| key);
+    object
+        .get(key)
+        .map(T::deserialize)
+        .transpose()
+        .with_context(|| format!("`{path}`"))
+}
+
+/// A bcrypt hash in the form paseo accepts at `daemon.auth.password` (upstream
+/// `BcryptHashSchema`, `persisted-config.ts`). Never printed.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+pub struct PasswordHash(String);
+
+impl TryFrom<String> for PasswordHash {
+    type Error = anyhow::Error;
+
+    /// Upstream's `/^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/`; the message is upstream's too,
+    /// and leaves the value out.
+    fn try_from(hash: String) -> Result<Self> {
+        let valid = match hash.as_bytes() {
+            [b'$', b'2', b'a' | b'b' | b'y', b'$', c1, c2, b'$', rest @ ..] => {
+                c1.is_ascii_digit()
+                    && c2.is_ascii_digit()
+                    && rest.len() == 53
+                    && rest
+                        .iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'/')
+            }
+            _ => false,
+        };
+        ensure!(valid, "Expected a bcrypt hash");
+        Ok(PasswordHash(hash))
+    }
+}
+
+impl fmt::Debug for PasswordHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PasswordHash(<redacted>)")
+    }
 }
 
 /// The persisted settings the tray shows. Unset keys take paseo's defaults.
@@ -107,70 +261,7 @@ pub struct Config {
 
 impl Config {
     pub fn read(home: &Path) -> Result<Config> {
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct Persisted {
-            daemon: Daemon,
-            features: Features,
-            log: Log,
-        }
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct Daemon {
-            listen: Option<String>,
-            relay: Relay,
-        }
-        /// COMPAT(relayOptInDefault), upstream `config.ts` until 2027-01-31: a config that
-        /// omits the flag starts the daemon with the relay on. Homes paseo creates say `false`
-        /// (`default_config`). An explicit `null` is invalid, as it is for paseo.
-        #[derive(Deserialize)]
-        #[serde(default)]
-        struct Relay {
-            enabled: bool,
-        }
-        impl Default for Relay {
-            fn default() -> Self {
-                Relay { enabled: true }
-            }
-        }
-        #[derive(Deserialize, Default)]
-        #[serde(default, rename_all = "camelCase")]
-        struct Features {
-            web_ui: Flag,
-        }
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct Flag {
-            enabled: bool,
-        }
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct Log {
-            file: LogFile,
-        }
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct LogFile {
-            path: Option<PathBuf>,
-        }
-
-        let persisted: Persisted = read_config(home)?;
-        let listen = persisted
-            .daemon
-            .listen
-            .unwrap_or_else(|| "127.0.0.1:6767".into());
-        // Upstream `getMainListenAddress`: a TCP list's first entry is the main address.
-        let main = if Endpoint::is_socket(&listen) {
-            listen
-        } else {
-            listen.split(',').next().unwrap_or_default().trim().into()
-        };
-        Ok(Config {
-            listen: main,
-            relay_enabled: persisted.daemon.relay.enabled,
-            web_ui_enabled: persisted.features.web_ui.enabled,
-            log_path: home.join(persisted.log.file.path.unwrap_or("daemon.log".into())),
-        })
+        ConfigDocument::read(home).map(ConfigDocument::into_observed_config)
     }
 }
 
@@ -682,6 +773,265 @@ pub mod tests {
         write(r#"{"version":2}"#);
         let error = format!("{:#}", Config::read(home).unwrap_err());
         assert!(error.contains("unsupported config version 2"), "{error}");
+    }
+
+    /// A hash of the form paseo accepts at `daemon.auth.password`.
+    pub fn bcrypt_shaped(fill: char) -> String {
+        format!("$2b$12${}", String::from(fill).repeat(53))
+    }
+
+    /// Paseo's schema (`PersistedConfigSchema`) at every key `ConfigDocument` checks, with
+    /// the parents on the way: what it rejects, the tray rejects, `null` included.
+    pub const MALFORMED: [(&str, &str); 16] = [
+        (r#"{"daemon":null}"#, "`daemon` is not an object"),
+        (r#"{"daemon":"bad"}"#, "`daemon` is not an object"),
+        (r#"{"daemon":[]}"#, "`daemon` is not an object"),
+        (r#"{"daemon":{"listen":null}}"#, "`daemon.listen`"),
+        (r#"{"daemon":{"listen":6767}}"#, "`daemon.listen`"),
+        (
+            r#"{"daemon":{"relay":null}}"#,
+            "`daemon.relay` is not an object",
+        ),
+        (
+            r#"{"daemon":{"relay":{"enabled":null}}}"#,
+            "`daemon.relay.enabled`",
+        ),
+        (
+            r#"{"daemon":{"relay":{"enabled":"yes"}}}"#,
+            "`daemon.relay.enabled`",
+        ),
+        (
+            r#"{"daemon":{"auth":null}}"#,
+            "`daemon.auth` is not an object",
+        ),
+        (
+            r#"{"daemon":{"auth":"bad"}}"#,
+            "`daemon.auth` is not an object",
+        ),
+        (
+            r#"{"daemon":{"auth":[]}}"#,
+            "`daemon.auth` is not an object",
+        ),
+        (
+            r#"{"daemon":{"auth":{"password":null}}}"#,
+            "`daemon.auth.password`",
+        ),
+        (
+            r#"{"daemon":{"auth":{"password":"plain"}}}"#,
+            "Expected a bcrypt hash",
+        ),
+        (
+            r#"{"features":{"webUi":{"enabled":null}}}"#,
+            "`features.webUi.enabled`",
+        ),
+        (r#"{"log":{"file":{"path":null}}}"#, "`log.file.path`"),
+        (
+            r#"{"log":{"file":{"path":""}}}"#,
+            "`log.file.path` is empty",
+        ),
+    ];
+
+    #[test]
+    fn a_config_document_is_held_to_paseos_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let write = |text: &str| fs::write(home.join(CONFIG), text).unwrap();
+        let more = [
+            (r#"{"log":{"file":null}}"#, "`log.file` is not an object"),
+            (r#"{"log":"daemon.log"}"#, "`log` is not an object"),
+            (
+                r#"{"features":{"webUi":[]}}"#,
+                "`features.webUi` is not an object",
+            ),
+            (
+                r#"{"daemon":{"auth":{"password":42}}}"#,
+                "`daemon.auth.password`",
+            ),
+        ];
+        for (text, reason) in MALFORMED.into_iter().chain(more) {
+            write(text);
+            let error = format!("{:#}", ConfigDocument::read(home).unwrap_err());
+            assert!(
+                error.contains("invalid config in") && error.contains(reason),
+                "{text}: {error}"
+            );
+        }
+        let hash = bcrypt_shaped('x');
+        write(&format!(
+            r#"{{"daemon":{{"listen":"","auth":{{"password":"{hash}"}}}},
+                "log":{{}},"features":{{"webUi":{{}}}},"other":null}}"#
+        ));
+        let config = Config::read(home).unwrap();
+        assert_eq!(config.listen, "", "an empty listen passes paseo's schema");
+        assert_eq!(config.log_path, home.join(DEFAULT_LOG_FILE));
+        assert!(!config.web_ui_enabled);
+        write(r#"{"daemon":{"auth":{}}}"#);
+        assert!(ConfigDocument::read(home).is_ok(), "no password yet");
+    }
+
+    #[test]
+    fn password_hashes_have_the_form_paseo_accepts() {
+        let valid = |hash: &str| PasswordHash::try_from(hash.to_owned()).is_ok();
+        let real = bcrypt::hash("pw", 4).unwrap();
+        assert!(valid(&real), "what the bcrypt crate writes");
+        for prefix in ["$2a$", "$2b$", "$2y$"] {
+            assert!(valid(&format!(
+                "{prefix}10${}",
+                "./aZ09".repeat(9)[..53].to_owned()
+            )));
+        }
+        for invalid in [
+            String::new(),
+            "plain".into(),
+            format!("$2x$12${}", "a".repeat(53)),
+            format!("$2b$1${}", "a".repeat(54)),
+            format!("$2b$12${}", "a".repeat(52)),
+            format!("$2b$12${}", "a".repeat(54)),
+            format!("$2b$12${}+", "a".repeat(52)),
+        ] {
+            assert!(!valid(&invalid), "{invalid}");
+        }
+        let error = format!(
+            "{:#}",
+            PasswordHash::try_from("secret".to_owned()).unwrap_err()
+        );
+        assert!(
+            !error.contains("secret"),
+            "the value is not echoed: {error}"
+        );
+    }
+
+    #[test]
+    fn a_config_document_is_an_object_of_version_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let write = |text: &str| fs::write(home.join(CONFIG), text).unwrap();
+        let read = || ConfigDocument::read(home).map(ConfigDocument::into_value);
+        assert_eq!(read().unwrap(), default_config(), "no file");
+        for root in ["[]", r#""str""#, "42", "null", "true"] {
+            write(root);
+            let error = format!("{:#}", read().unwrap_err());
+            assert!(error.contains("not a JSON object"), "{root}: {error}");
+        }
+        for version in ["1", "1.0", "1e0"] {
+            write(&format!(r#"{{"version":{version}}}"#));
+            assert!(read().is_ok(), "{version} is 1 to paseo");
+        }
+        for version in ["2", "0", r#""1""#, "null", "[]"] {
+            write(&format!(r#"{{"version":{version}}}"#));
+            let error = format!("{:#}", read().unwrap_err());
+            assert!(error.contains("unsupported config version"), "{error}");
+        }
+        write("\u{feff}{\"b\":1,\"a\":2}");
+        let keys: Vec<_> = read()
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(
+            keys,
+            ["b", "a"],
+            "one byte order mark stripped, key order kept"
+        );
+        write("\u{feff}\u{feff}{}");
+        assert!(read().is_err(), "paseo strips only one");
+    }
+
+    #[test]
+    fn setting_the_password_hash_creates_sections_and_keeps_everything_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let hash = PasswordHash::try_from(bcrypt_shaped('n')).unwrap();
+        let set = |text: &str| {
+            fs::write(home.join(CONFIG), text).unwrap();
+            let mut config = ConfigDocument::read(home).unwrap();
+            config.set_password_hash(&hash);
+            config
+        };
+
+        let config = set(r#"{"z":1,"version":1}"#);
+        assert_eq!(
+            config.to_pretty_json(),
+            format!(
+                "{{\n  \"z\": 1,\n  \"version\": 1,\n  \"daemon\": {{\n    \"auth\": {{\n      \
+                 \"password\": \"{}\"\n    }}\n  }}\n}}\n",
+                bcrypt_shaped('n')
+            )
+        );
+        let old = bcrypt_shaped('o');
+        let config = set(&format!(
+            r#"{{"daemon":{{"auth":{{"x":0,"password":"{old}","y":[]}},"listen":"l"}}}}"#
+        ))
+        .into_value();
+        assert_eq!(
+            config,
+            json!({ "daemon": {
+                "auth": { "x": 0, "password": bcrypt_shaped('n'), "y": [] },
+                "listen": "l"
+            } })
+        );
+        let auth = config["daemon"]["auth"].as_object().unwrap();
+        assert_eq!(
+            auth.keys().collect::<Vec<_>>(),
+            ["x", "password", "y"],
+            "in place"
+        );
+    }
+
+    #[test]
+    fn a_config_document_never_prints_its_password_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut config = ConfigDocument::read(home).unwrap();
+        let hash = PasswordHash::try_from(bcrypt_shaped('s')).unwrap();
+        assert!(!format!("{hash:?}").contains("sss"));
+        config.set_password_hash(&hash);
+        assert!(!format!("{config:?}").contains("sss"));
+    }
+
+    /// Validated once, in `ConfigDocument::read`, so every consumer refuses the same files:
+    /// the observer, the settings window's save and the password, which also leaves the
+    /// file byte for byte as it was.
+    #[test]
+    fn every_consumer_refuses_what_paseo_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cli = crate::cli::Cli::new(&crate::config::Settings {
+            home: Some(home.into()),
+            // Never reached; if it were, nothing real runs.
+            cli_path: Some(home.join("no-such-paseo")),
+            ..Default::default()
+        })
+        .unwrap();
+        let edit = crate::daemon_config::Edit::Unset {
+            path: "worktrees.root",
+        };
+        for (text, reason) in MALFORMED {
+            fs::write(home.join(CONFIG), text).unwrap();
+            let observed = format!("{:#}", Config::read(home).unwrap_err());
+            let failed =
+                crate::daemon_config::apply(&cli, std::slice::from_ref(&edit)).expect_err(text);
+            assert_eq!(
+                failed.rollback,
+                crate::daemon_config::Rollback::Untouched,
+                "{text}"
+            );
+            let saved = format!("{:#}", failed.cause);
+            let password = format!(
+                "{:#}",
+                crate::password::set_password(home, "s3cret").unwrap_err()
+            );
+            for error in [observed, saved, password] {
+                assert!(error.contains(reason), "{text}: {error}");
+            }
+            assert_eq!(
+                fs::read(home.join(CONFIG)).unwrap(),
+                text.as_bytes(),
+                "{text}"
+            );
+        }
     }
 
     #[test]

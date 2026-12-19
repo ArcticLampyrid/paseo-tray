@@ -168,7 +168,8 @@ pub fn open_daemon(cli: Cli, enable_web_ui: bool) -> Result<DaemonDialog> {
     dialog.on_restart_daemon(|| {
         let _ = send(Event::Chose(Action::Restart));
     });
-    let form = home::read_config(cli.home()).map(|config| daemon_config::read(&config));
+    let form = home::ConfigDocument::read(cli.home())
+        .map(|config| daemon_config::read(&config.into_value()));
     load_daemon(&dialog, form, cli, enable_web_ui);
     dialog.show()?;
     Ok(dialog)

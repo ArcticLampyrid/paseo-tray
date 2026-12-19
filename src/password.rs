@@ -8,7 +8,6 @@ use crate::{
     fsutil, home,
 };
 use anyhow::{Context, Result};
-use serde_json::{Map, Value};
 use std::path::Path;
 
 const BCRYPT_COST: u32 = 12;
@@ -89,66 +88,30 @@ pub fn save(cli: &Cli, password: &str) -> Result<Outcome> {
 /// Into an existing `config.json`, or a new one that starts as paseo's own (relay off):
 /// a file holding only the password would leave `daemon.relay.enabled` out, which starts the
 /// daemon with the relay on (`home::Config`). Upstream's offline `set-password` has that
-/// flaw; the tray does not copy it.
+/// flaw; the tray does not copy it. A file paseo's schema rejects (`home::ConfigDocument`),
+/// which setting the password in could mean destroying something, is left untouched.
 pub fn set_password(home: &Path, password: &str) -> Result<()> {
     // Hash first (it takes a few hundred ms): the read-modify-write below then only
     // spans microseconds, which keeps the window for racing a `paseo daemon config` edit tiny.
     let hash = bcrypt::hash(password, BCRYPT_COST).context("hashing the password")?;
-    let existing = home::read_config(home)?;
-    let contents = serde_json::to_string_pretty(&with_password_hash(existing, &hash))?;
-    fsutil::write_atomically(&home.join(home::CONFIG), &format!("{contents}\n"))
-}
-
-/// Sets `daemon.auth.password`, leaving every other key untouched.
-fn with_password_hash(mut config: Value, hash: &str) -> Value {
-    let mut auth = &mut config;
-    for key in ["daemon", "auth"] {
-        if !auth.is_object() {
-            *auth = Value::Object(Map::new());
-        }
-        auth = auth
-            .as_object_mut()
-            .expect("just ensured an object")
-            .entry(key)
-            .or_insert_with(|| Value::Object(Map::new()));
-    }
-    if !auth.is_object() {
-        *auth = Value::Object(Map::new());
-    }
-    auth["password"] = Value::String(hash.into());
-    config
+    let hash = home::PasswordHash::try_from(hash).context("hashing the password")?;
+    let mut config = home::ConfigDocument::read(home)?;
+    config.set_password_hash(&hash);
+    fsutil::write_atomically(&home.join(home::CONFIG), &config.to_pretty_json())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::fs;
 
-    #[test]
-    fn replaces_only_the_password_and_keeps_key_order() {
-        let before = json!({
-            "version": 1,
-            "daemon": { "listen": "127.0.0.1:6767", "auth": { "password": "old", "other": 1 } },
-            "features": { "webUi": { "enabled": true } }
-        });
-        let after = with_password_hash(before.clone(), "NEW");
-        assert_eq!(
-            after["daemon"]["auth"],
-            json!({ "password": "NEW", "other": 1 })
-        );
-        assert_eq!(after["daemon"]["listen"], before["daemon"]["listen"]);
-        assert_eq!(after["features"], before["features"]);
-        assert_eq!(
-            after.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["version", "daemon", "features"]
-        );
+    fn on_disk(home: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(home.join(home::CONFIG)).unwrap()).unwrap()
     }
 
-    #[test]
-    fn creates_missing_sections() {
-        let after = with_password_hash(json!({ "version": 1 }), "H");
-        assert_eq!(after["daemon"]["auth"]["password"], "H");
+    fn hash_in(config: &Value) -> &str {
+        config["daemon"]["auth"]["password"].as_str().unwrap()
     }
 
     #[test]
@@ -156,7 +119,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         set_password(home, "s3cret").unwrap();
-        let mut config: Value = home::read_config(home).unwrap();
+        let mut config = on_disk(home);
         assert!(config["daemon"]["auth"]["password"].is_string());
         assert_eq!(config["daemon"]["relay"]["enabled"], false);
         assert!(!home::Config::read(home).unwrap().relay_enabled);
@@ -173,17 +136,168 @@ mod tests {
         }
     }
 
+    /// `COMPAT(relayOptInDefault)`: an existing file without the flag means relay on, and
+    /// saving a password must not change that either way.
     #[test]
     fn an_existing_config_keeps_its_relay_setting_or_lack_of_one() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         fs::write(home.join("config.json"), r#"{"version":1}"#).unwrap();
+        assert!(home::Config::read(home).unwrap().relay_enabled);
         set_password(home, "s3cret").unwrap();
-        let config: Value = home::read_config(home).unwrap();
         assert!(
-            config["daemon"].get("relay").is_none(),
+            on_disk(home)["daemon"].get("relay").is_none(),
             "not the tray's to decide"
         );
+        assert!(home::Config::read(home).unwrap().relay_enabled);
+    }
+
+    /// Only the password changes: unknown keys, their order and their layout survive, so the
+    /// file differs from before in the hash alone.
+    #[test]
+    fn everything_but_the_password_survives_byte_for_byte() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let before = |hash: &str| {
+            format!(
+                r#"{{
+  "zeta": {{
+    "nested": [
+      1,
+      "two",
+      null
+    ]
+  }},
+  "daemon": {{
+    "relay": {{
+      "enabled": true
+    }},
+    "auth": {{
+      "password": "{hash}",
+      "futureKey": {{}}
+    }},
+    "listen": "127.0.0.1:7000"
+  }},
+  "version": 1,
+  "alpha": []
+}}
+"#
+            )
+        };
+        let old = home::tests::bcrypt_shaped('o');
+        fs::write(home.join(home::CONFIG), before(&old)).unwrap();
+        set_password(home, "s3cret").unwrap();
+        let after = fs::read_to_string(home.join(home::CONFIG)).unwrap();
+        let hash = hash_in(&serde_json::from_str(&after).unwrap()).to_owned();
+        assert_eq!(after, before(&hash));
+    }
+
+    #[test]
+    fn sections_are_created_where_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::write(
+            home.join(home::CONFIG),
+            r#"{"version":1,"daemon":{"listen":"127.0.0.1:1"},"app":{}}"#,
+        )
+        .unwrap();
+        set_password(home, "s3cret").unwrap();
+        let config = on_disk(home);
+        assert_eq!(
+            config["daemon"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["listen", "auth"],
+            "appended"
+        );
+        assert_eq!(
+            config.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["version", "daemon", "app"]
+        );
+    }
+
+    /// Legacy keys paseo still honours, or folds away when it rewrites the file itself, are
+    /// not the password's business: saving one leaves them as they are.
+    #[test]
+    fn legacy_keys_are_not_migrated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let legacy = json!({
+            "daemon": {
+                "allowedHosts": ["old.test"],
+                "mcp": { "enabled": false, "injectIntoAgents": false }
+            },
+            "providers": { "openai": { "apiKey": "sk-legacy" } },
+            "features": { "dictation": { "stt": { "provider": "OpenAI" } } }
+        });
+        fs::write(home.join(home::CONFIG), legacy.to_string()).unwrap();
+        set_password(home, "s3cret").unwrap();
+        let mut config = on_disk(home);
+        config["daemon"].as_object_mut().unwrap().remove("auth");
+        assert!(config == legacy, "config.json changed beyond the password");
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_accepted_and_not_written_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::write(
+            home.join(home::CONFIG),
+            "\u{feff}{\"version\":1,\"daemon\":{\"relay\":{\"enabled\":false}}}",
+        )
+        .unwrap();
+        set_password(home, "s3cret").unwrap();
+        let text = fs::read_to_string(home.join(home::CONFIG)).unwrap();
+        assert!(text.starts_with('{'), "as paseo writes it");
+        assert_eq!(on_disk(home)["daemon"]["relay"]["enabled"], false);
+    }
+
+    /// A document paseo's schema rejects is not the tray's to rewrite; in particular one
+    /// whose root, `daemon` or `daemon.auth` is not an object cannot take the password
+    /// without destroying what is there. The save fails, and the file keeps its exact bytes
+    /// (`home::tests::every_consumer_refuses_what_paseo_refuses` covers the rest).
+    #[test]
+    fn a_malformed_config_is_refused_and_left_byte_for_byte() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cases = [
+            ("[]", "not a JSON object"),
+            (r#""str""#, "not a JSON object"),
+            ("42", "not a JSON object"),
+            ("null", "not a JSON object"),
+            (r#"{"version":1,"daemon":"bad"}"#, "`daemon`"),
+            (r#"{"version":1,"daemon":null}"#, "`daemon`"),
+            (r#"{"version":1,"daemon":[]}"#, "`daemon`"),
+            (r#"{"daemon":{"listen":"x","auth":"bad"}}"#, "`daemon.auth`"),
+            (r#"{"daemon":{"auth":null}}"#, "`daemon.auth`"),
+            (r#"{"daemon":{"auth":[]}}"#, "`daemon.auth`"),
+            (r#"{"daemon":{"auth":{"password":"plain"}}}"#, "bcrypt"),
+            (r#"{"daemon":{"listen":null}}"#, "`daemon.listen`"),
+            (
+                r#"{"daemon":{"relay":{"enabled":null}}}"#,
+                "`daemon.relay.enabled`",
+            ),
+            (
+                r#"{"version":2,"daemon":{}}"#,
+                "unsupported config version 2",
+            ),
+            ("{ not json", "invalid config"),
+        ];
+        for (text, reason) in cases {
+            fs::write(home.join(home::CONFIG), text).unwrap();
+            let error = format!("{:#}", set_password(home, "s3cret").unwrap_err());
+            assert!(error.contains(reason), "{text}: {error}");
+            assert!(!error.contains("$2b$"), "{text}: the hash is not echoed");
+            assert_eq!(
+                fs::read(home.join(home::CONFIG)).unwrap(),
+                text.as_bytes(),
+                "{text}"
+            );
+        }
+        let leftovers = fs::read_dir(home).unwrap().count();
+        assert_eq!(leftovers, 1, "no temp file left behind");
     }
 
     fn reloaded(applied: &[&str], restart: &[&str], overridden: &[&str]) -> Reloaded {

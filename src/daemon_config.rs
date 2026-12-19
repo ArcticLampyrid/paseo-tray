@@ -84,14 +84,15 @@ pub const FIELDS: [Field; 10] = [
         Kind::Text,
         true,
     ),
-    // COMPAT(relayOptInDefault), upstream `config.ts` until 2027-01-31: an omitted flag
-    // starts the daemon with the relay on (see `home::Config`).
+    // COMPAT(relayOptInDefault): an omitted flag means on (see the constant).
     field(
         Group::Network,
         "daemon.relay.enabled",
         "Relay",
         "Reach this daemon through the Paseo relay.",
-        Kind::Flag { default: true },
+        Kind::Flag {
+            default: home::RELAY_ENABLED_IF_OMITTED,
+        },
         false,
     ),
     field(
@@ -99,7 +100,9 @@ pub const FIELDS: [Field; 10] = [
         "features.webUi.enabled",
         "WebUI",
         "Serve the bundled web UI from the daemon.",
-        Kind::Flag { default: false },
+        Kind::Flag {
+            default: home::WEB_UI_ENABLED_IF_OMITTED,
+        },
         true,
     ),
     field(
@@ -263,7 +266,7 @@ fn text_of(kind: Kind, value: Option<&Value>) -> String {
     }
 }
 
-/// The form for a `config.json` value (as read by `home::read_config`).
+/// The form for a `config.json` value (as read by `home::ConfigDocument`).
 pub fn read(config: &Value) -> Form {
     let config = as_paseo_reads(config.clone());
     FIELDS
@@ -557,7 +560,7 @@ trait Paseo {
 
 impl Paseo for &Cli {
     fn read(&mut self) -> anyhow::Result<Value> {
-        home::read_config(self.home())
+        home::ConfigDocument::read(self.home()).map(home::ConfigDocument::into_value)
     }
 
     fn run(&mut self, edit: &Edit) -> anyhow::Result<SetResult> {
@@ -1479,7 +1482,7 @@ mod interop {
     fn relay_and_tools_apply_live_but_address_and_webui_need_a_restart() {
         let cli = scratch();
         let _restore = Restore::new(&cli);
-        let current = || read(&home::read_config(cli.home()).unwrap());
+        let current = || read(&home::ConfigDocument::read(cli.home()).unwrap().into_value());
         let before = current();
         let saved = apply(
             &cli,
@@ -1530,8 +1533,8 @@ mod interop {
         let cli = scratch();
         let _restore = Restore::new(&cli);
         let config = || {
-            home::read_config::<Value>(cli.home())
-                .map(as_paseo_reads)
+            home::ConfigDocument::read(cli.home())
+                .map(|config| as_paseo_reads(config.into_value()))
                 .unwrap()
         };
         let before = config();

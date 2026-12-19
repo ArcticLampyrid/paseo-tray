@@ -21,20 +21,28 @@ Each observation (`daemon::Observer::observe`) reads, in order:
 1. **CLI present.** The configured `paseo` must be an executable file (or one on `PATH`);
    otherwise the tray could not control anything. Checked until found, then trusted until
    the settings change.
-2. **`<home>/config.json`** (`home::Config`): a missing file reads as the one paseo writes
-   into a new home (`home::default_config`, upstream `DEFAULT_PERSISTED_CONFIG` in
-   `persisted-config.ts`); a leading byte-order mark is ignored. Read: `daemon.listen`
-   (default `127.0.0.1:6767`; the first entry of a comma-separated TCP list),
+2. **`<home>/config.json`** (`home::ConfigDocument`, then `home::Config`): a missing file
+   reads as the one paseo writes into a new home (`home::default_config`, upstream
+   `DEFAULT_PERSISTED_CONFIG` in `persisted-config.ts`); one leading byte-order mark is
+   ignored, as upstream `parseConfigText` does. The root must be a JSON object whose
+   `version` is absent or 1. Read: `daemon.listen` (default `127.0.0.1:6767`, upstream
+   `DEFAULT_DAEMON_LISTEN`; the first entry of a comma-separated TCP list),
    `daemon.relay.enabled`, `features.webUi.enabled` (default `false`) and `log.file.path`
-   (default `daemon.log`, relative to the home).
+   (default `daemon.log`, upstream `DEFAULT_DAEMON_LOG_FILENAME`, relative to the home).
+   The defaults are constants in `home.rs` that the settings window shares.
    An omitted `daemon.relay.enabled` means **on**: upstream `COMPAT(relayOptInDefault)`
    (`config.ts`, until 2027-01-31) starts a daemon whose config leaves the flag out with
    the relay on. Homes paseo creates say `false`, so a missing file reads as off. An
    explicit `null` is invalid, as paseo's schema has it (the status is unavailable). This is
    what the next start will do; while running, the daemon's own answer (step 4) is shown
-   instead. Unparseable JSON, a `version` other than 1, or a
-   wrong type at one of these keys is an error. Unlike paseo the tray does not reject unknown keys; the daemon itself
-   reports those when it starts.
+   instead.
+   `home::ConfigDocument::read` is the one place `config.json` is validated, for every
+   consumer (status, settings window, password): unparseable JSON, a root that is not an
+   object, a `version` other than 1, a wrong type at one of these keys or at
+   `daemon.auth.password` (`null` included; an empty `log.file.path`; a password that is
+   not a bcrypt hash, upstream `BcryptHashSchema`), or a non-object on the way to one
+   (`daemon.auth` included) is an error, as paseo's schema has it. Unlike paseo the tray
+   does not reject unknown keys; the daemon itself reports those when it starts.
 3. **`<home>/paseo.pid`** (`home::Lock`, upstream `pid-lock.ts`): JSON
    `{ pid, startedAt, hostname, uid, listen, serverId?, desktopManaged?, heartbeat?,
    ownerEndpoint?, bootId? }`, checked field for field as upstream `parsePidLockInfo` does
@@ -219,7 +227,7 @@ which also takes the lifecycle from the lock and the relay from `daemon.get_stat
 ## Editing the daemon config
 
 The daemon settings window reads `<home>/config.json` with the same reader as the status
-check (`home::read_config`) when it opens, then runs `paseo daemon config set` (or
+check (`home::ConfigDocument`) when it opens, so it refuses the same files, then runs `paseo daemon config set` (or
 `config unset` for an emptied field) for each changed value. The editable fields are one
 table, `FIELDS` in `src/daemon_config.rs`: path,
 label, kind, default shown while the key is unset, and whether a restart is needed. Defaults
@@ -330,10 +338,18 @@ tray (the CLI's own `qr` field is terminal art).
 config set` refuses to edit `daemon.auth`, so the tray reproduces what it writes:
 
 - bcrypt, cost 12, over the plain password (no pre-hashing), stored at
-  `daemon.auth.password` in `<home>/config.json` (read with `home::read_config`).
-- All other keys, and their order, are preserved. The file is written to a temporary file
-  and renamed; new files get mode `0600` on Unix (on Windows they inherit the home's
-  access control, which is private to the user under the profile directory).
+  `daemon.auth.password` in `<home>/config.json` (read and validated as
+  `home::ConfigDocument`, then `ConfigDocument::set_password_hash`).
+- All other keys, unknown ones included, and their order, are preserved; legacy keys are
+  not migrated (paseo folds them itself when it next rewrites the file). Missing `daemon`
+  and `daemon.auth` objects are created. A file the read above rejects is never
+  rewritten, so a `daemon` or `daemon.auth` that is there and not an object (`null`, a
+  string, an array, …) is never replaced: the save fails and leaves the file byte for
+  byte as it was. That includes an existing password that is not a bcrypt hash, which
+  paseo would refuse too; fix it in `config.json`. The output is formatted as paseo writes
+  it (two-space indent, trailing newline, no byte-order mark). The file is written to a
+  temporary file and renamed; new files get mode `0600` on Unix (on Windows they inherit
+  the home's access control, which is private to the user under the profile directory).
 - A home without `config.json` gets paseo's own new-home config
   (`home::default_config`) plus the password. A file holding only the password would
   leave `daemon.relay.enabled` out, which starts the daemon with the relay on

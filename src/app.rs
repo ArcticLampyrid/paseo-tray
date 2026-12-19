@@ -190,17 +190,15 @@ impl App {
 
     fn open(&mut self, dialog: Dialog) -> Result<()> {
         let cli = self.cli.clone();
-        let running = self.state.observed() == Some(daemon::Status::Running);
         match dialog {
             Dialog::Password => {
-                let home = cli.home().to_path_buf();
-                self.dialogs.password = Some(dialogs::open_password(home, running)?);
+                self.dialogs.password = Some(dialogs::open_password(cli)?);
             }
             Dialog::Daemon { enable_web_ui } => {
                 (self.state.snapshot.as_ref())
                     .and_then(daemon::Snapshot::known)
                     .context("the daemon's configuration is not available")?;
-                self.dialogs.daemon = Some(dialogs::open_daemon(cli, enable_web_ui, running)?);
+                self.dialogs.daemon = Some(dialogs::open_daemon(cli, enable_web_ui)?);
             }
             Dialog::Pair => self.dialogs.pair = Some(dialogs::open_pair(cli)?),
             Dialog::Settings => {

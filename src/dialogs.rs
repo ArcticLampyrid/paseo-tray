@@ -30,9 +30,8 @@ use std::{
 
 // ---- password ---------------------------------------------------------------
 
-pub fn open_password(home: PathBuf, daemon_running: bool) -> Result<PasswordDialog> {
+pub fn open_password(cli: Cli) -> Result<PasswordDialog> {
     let dialog = PasswordDialog::new()?;
-    dialog.set_daemon_running(daemon_running);
     dialog.on_dismiss(close_on(&dialog));
     dialog.on_restart_daemon(|| {
         let _ = send(Event::Chose(Action::Restart));
@@ -46,9 +45,9 @@ pub fn open_password(home: PathBuf, daemon_running: bool) -> Result<PasswordDial
         }
         dialog.set_busy(true);
         dialog.set_message(SharedString::new());
-        let (home, weak, password) = (home.clone(), weak.clone(), password.to_string());
+        let (cli, weak, password) = (cli.clone(), weak.clone(), password.to_string());
         thread::spawn(move || {
-            let result = password::set_password(&home, &password);
+            let result = password::save(&cli, &password);
             let _ = weak.upgrade_in_event_loop(move |dialog| finish_password(&dialog, result));
         });
     });
@@ -56,21 +55,16 @@ pub fn open_password(home: PathBuf, daemon_running: bool) -> Result<PasswordDial
     Ok(dialog)
 }
 
-fn finish_password(dialog: &PasswordDialog, result: Result<()>) {
+fn finish_password(dialog: &PasswordDialog, result: Result<password::Outcome>) {
     dialog.set_busy(false);
     dialog.set_password(SharedString::new());
     dialog.set_confirm(SharedString::new());
     match result {
-        Ok(()) => {
+        Ok(outcome) => {
             dialog.set_success(true);
-            dialog.set_message(
-                if dialog.get_daemon_running() {
-                    "Password saved. The running daemon needs a restart to use it."
-                } else {
-                    "Password saved."
-                }
-                .into(),
-            );
+            dialog.set_restart_needed(outcome.restart_needed());
+            dialog.set_message(outcome.message().into());
+            let _ = send(Event::Refresh);
         }
         Err(e) => dialog.set_message(format!("{e:#}").into()),
     }
@@ -165,7 +159,7 @@ fn show_offer(
 
 // ---- daemon settings --------------------------------------------------------
 
-pub fn open_daemon(cli: Cli, enable_web_ui: bool, daemon_running: bool) -> Result<DaemonDialog> {
+pub fn open_daemon(cli: Cli, enable_web_ui: bool) -> Result<DaemonDialog> {
     let dialog = DaemonDialog::new()?;
     dialog.on_dismiss(close_on(&dialog));
     dialog.on_open_config(|| {
@@ -175,19 +169,13 @@ pub fn open_daemon(cli: Cli, enable_web_ui: bool, daemon_running: bool) -> Resul
         let _ = send(Event::Chose(Action::Restart));
     });
     let form = home::read_config(cli.home()).map(|config| daemon_config::read(&config));
-    load_daemon(&dialog, form, cli, enable_web_ui, daemon_running);
+    load_daemon(&dialog, form, cli, enable_web_ui);
     dialog.show()?;
     Ok(dialog)
 }
 
 /// Fills the form from the config as read and wires the callbacks that need it.
-fn load_daemon(
-    dialog: &DaemonDialog,
-    result: Result<Form>,
-    cli: Cli,
-    enable_web_ui: bool,
-    daemon_running: bool,
-) {
+fn load_daemon(dialog: &DaemonDialog, result: Result<Form>, cli: Cli, enable_web_ui: bool) {
     let initial = match result {
         Ok(form) => form,
         Err(e) => {
@@ -245,7 +233,6 @@ fn load_daemon(
             Ok(edits) => edits,
             Err(problem) => return dialog.set_message(problem.into()),
         };
-        let undo = daemon_config::edits(&wanted, &initial).unwrap_or_default();
         if edits.is_empty() {
             let _ = dialog.hide();
             return;
@@ -254,10 +241,8 @@ fn load_daemon(
         dialog.set_message(SharedString::new());
         let (cli, weak) = (cli.clone(), weak.clone());
         thread::spawn(move || {
-            let result = daemon_config::apply(&cli, &edits, &undo);
-            let _ = weak.upgrade_in_event_loop(move |dialog| {
-                finish_daemon(&dialog, result, daemon_running)
-            });
+            let result = daemon_config::apply(&cli, &edits);
+            let _ = weak.upgrade_in_event_loop(move |dialog| finish_daemon(&dialog, result));
         });
     });
 }
@@ -279,30 +264,26 @@ fn field_row(field: &Field, text: &str) -> FieldRow {
     }
 }
 
-fn finish_daemon(dialog: &DaemonDialog, result: Result<Vec<String>>, daemon_running: bool) {
+fn finish_daemon(
+    dialog: &DaemonDialog,
+    result: Result<daemon_config::Saved, daemon_config::Failed>,
+) {
     dialog.set_busy(false);
     match result {
-        Ok(restart_required) => {
+        Ok(saved) => {
             dialog.set_success(true);
-            let restart_needed = daemon_running && !restart_required.is_empty();
-            dialog.set_restart_needed(restart_needed);
-            dialog.set_message(
-                if restart_needed {
-                    format!(
-                        "Saved. A daemon restart is needed for: {}.",
-                        restart_required.join(", ")
-                    )
-                } else if daemon_running {
-                    "Saved and applied.".to_string()
-                } else {
-                    "Saved. It takes effect when the daemon starts.".to_string()
-                }
-                .into(),
-            );
-            let _ = send(Event::Refresh);
+            dialog.set_restart_needed(saved.restart_needed());
+            dialog.set_message(saved.message().into());
         }
-        Err(e) => dialog.set_message(format!("{e:#}").into()),
+        // The form no longer matches config.json: close it rather than save it again.
+        Err(failed) if failed.form_is_stale() => {
+            dialog.set_failed(true);
+            dialog.set_message(failed.message().into());
+        }
+        Err(failed) => dialog.set_message(failed.message().into()),
     }
+    // Even a failed save may have changed what the daemon runs with.
+    let _ = send(Event::Refresh);
 }
 
 // ---- settings ---------------------------------------------------------------

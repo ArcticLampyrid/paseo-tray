@@ -85,10 +85,13 @@ impl Cli {
             return Ok(stdout);
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let message = [stderr.trim(), stdout.trim()]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or("no output");
+        let message = json_error(&stdout).unwrap_or_else(|| {
+            [stderr.trim(), stdout.trim()]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or("no output")
+                .into()
+        });
         bail!("`paseo {}` failed: {message}", args.join(" "))
     }
 
@@ -99,9 +102,37 @@ impl Cli {
     }
 }
 
+/// With `--json`, paseo reports a failure on stdout as `{"error":{"code","message","details"?}}`
+/// (upstream CLI `output` helpers). `details` is a stack trace, so only code and message are kept.
+fn json_error(stdout: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Failure {
+        error: Reported,
+    }
+    #[derive(serde::Deserialize)]
+    struct Reported {
+        code: String,
+        message: String,
+    }
+    let Failure { error } = serde_json::from_str(stdout).ok()?;
+    Some(format!("{} ({})", error.message, error.code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_failures_keep_message_and_code_but_not_the_stack() {
+        let stdout = r#"{"error":{"code":"CONFIG_SAVED_RELOAD_FAILED",
+            "message":"Saved; reload failed: boom","details":"Error: at x.js:1"}}"#;
+        assert_eq!(
+            json_error(stdout).as_deref(),
+            Some("Saved; reload failed: boom (CONFIG_SAVED_RELOAD_FAILED)")
+        );
+        assert_eq!(json_error("plain text"), None);
+        assert_eq!(json_error(r#"{"action":"saved"}"#), None);
+    }
 
     fn cli(path: &str) -> Cli {
         Cli::new(&Settings {

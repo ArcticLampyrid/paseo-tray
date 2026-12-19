@@ -45,10 +45,11 @@ pub fn view(state: &AppState) -> View {
         address_line: daemon.map_or_else(|| "Address: unknown".into(), address_line),
         relay_line: format!(
             "Relay: {}",
-            if daemon.is_some_and(Daemon::relay_enabled) {
-                "enabled"
-            } else {
-                "disabled"
+            match daemon.map(Daemon::relay_enabled) {
+                Some(true) => "enabled",
+                Some(false) => "disabled",
+                // Unavailable or not yet checked: nothing is known, least of all "off".
+                None => "unknown",
             }
         ),
         error_line: error.map_or_else(String::new, |e| format!("Error: {}", summarize(e))),
@@ -170,9 +171,19 @@ mod tests {
         let v = view(&state);
         assert_eq!(v.error_line, "Error: invalid config");
         assert_eq!(v.address_line, "Address: unknown");
+        assert_eq!(v.relay_line, "Relay: unknown", "not disabled");
         assert!(!v.daemon_known && !v.can_control);
         assert_eq!(v.tone, Tone::Error);
         assert_eq!(v, view(&state), "same state, same view: nothing to redraw");
+    }
+
+    #[test]
+    fn before_the_first_poll_the_relay_is_unknown() {
+        let state = AppState::new(
+            Settings::default(),
+            Some(crate::autostart::LaunchAtLogin::Off),
+        );
+        assert_eq!(view(&state).relay_line, "Relay: unknown");
     }
 
     /// The advice must survive the cut, however long the address.

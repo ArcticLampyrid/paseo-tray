@@ -47,19 +47,31 @@ variable, so `cargo run` always reads `%APPDATA%\paseo-tray\config.toml`. Write 
 `home` there before running, or restrict yourself to the interop tests below, which take
 the home from `PASEO_TRAY_TEST_HOME`.
 
-## Password interoperability test
+## Password interoperability tests
 
-An ignored test writes a hash into a scratch home so a real daemon can be tried against it.
-Name it exactly: a bare `--ignored` would also run the other interop tests, some of which
-edit the daemon config.
+Two ignored tests take the scratch home from `PASEO_TRAY_TEST_HOME`. Name them exactly: a
+bare `--ignored` would also run the other interop tests, some of which edit the daemon
+config.
+
+- `write_password_into_scratch_home` only writes the hash, so a daemon started afterwards
+  can be tried against it. On a home without `config.json` it creates paseo's new-home
+  config, whose listen address is the default `127.0.0.1:6767`: set `daemon.listen` before
+  starting it.
+- `a_running_daemon_reloads_the_password` needs a running daemon and expects it to take the
+  password live (`Outcome::Live`): the supervisor and worker pids in `paseo daemon status
+  --json` stay the same.
 
 ```sh
 PASEO_TRAY_TEST_HOME=/tmp/paseo-scratch PASEO_TRAY_TEST_PASSWORD=pw \
-  cargo test -- --ignored password::interop
-paseo daemon start --home /tmp/paseo-scratch
+  cargo test -- --ignored password::interop::a_running_daemon_reloads_the_password
 PASEO_PASSWORD=pw paseo --host 127.0.0.1:6799 ls      # accepted
 PASEO_PASSWORD=wrong paseo --host 127.0.0.1:6799 ls   # "Incorrect password"
 ```
+
+`paseo daemon start` ignores `PASEO_PASSWORD` in your shell. To see the override reported,
+run the scratch daemon in the foreground with `PASEO_PASSWORD=x paseo daemon run --home
+/tmp/paseo-scratch`; the test above then fails with `Overridden`, which is the expected
+outcome there.
 
 ## Status interoperability test and timing
 
@@ -79,11 +91,14 @@ into a second scratch directory and point the test at that; without the record i
 report the listener's refusal, with it it must read running. Nothing is written to the
 daemon's own home.
 
-## Daemon config interoperability test
+## Daemon config interoperability tests
 
-With a daemon running on a scratch home, an ignored test checks that the daemon settings
-edits are reported correctly (relay applies live; address and WebUI need a restart) and
-restores the config afterwards:
+With a daemon running on a scratch home, ignored tests check that the daemon settings
+edits are reported correctly (relay and tools apply live; address and WebUI need a
+restart), and that a save whose second edit fails its reload (`CONFIG_SAVED_RELOAD_FAILED`,
+set off with an unparseable extra listen address) after a first edit went through live is
+rolled back, both edits, to the config it had before. Both restore the raw `config.json`
+when they end, a panic included, and have the daemon reload it:
 
 ```sh
 PASEO_TRAY_TEST_HOME=/tmp/paseo-scratch cargo test -- --ignored daemon_config::interop

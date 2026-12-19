@@ -21,11 +21,18 @@ Each observation (`daemon::Observer::observe`) reads, in order:
 1. **CLI present.** The configured `paseo` must be an executable file (or one on `PATH`);
    otherwise the tray could not control anything. Checked until found, then trusted until
    the settings change.
-2. **`<home>/config.json`** (`home::Config`): a missing file means paseo's defaults; a
-   leading byte-order mark is ignored. Read: `daemon.listen` (default `127.0.0.1:6767`;
-   the first entry of a comma-separated TCP list), `daemon.relay.enabled` (default
-   `false`), `features.webUi.enabled` (default `false`) and `log.file.path` (default
-   `daemon.log`, relative to the home). Unparseable JSON, a `version` other than 1, or a
+2. **`<home>/config.json`** (`home::Config`): a missing file reads as the one paseo writes
+   into a new home (`home::default_config`, upstream `DEFAULT_PERSISTED_CONFIG` in
+   `persisted-config.ts`); a leading byte-order mark is ignored. Read: `daemon.listen`
+   (default `127.0.0.1:6767`; the first entry of a comma-separated TCP list),
+   `daemon.relay.enabled`, `features.webUi.enabled` (default `false`) and `log.file.path`
+   (default `daemon.log`, relative to the home).
+   An omitted `daemon.relay.enabled` means **on**: upstream `COMPAT(relayOptInDefault)`
+   (`config.ts`, until 2027-01-31) starts a daemon whose config leaves the flag out with
+   the relay on. Homes paseo creates say `false`, so a missing file reads as off. An
+   explicit `null` is invalid, as paseo's schema has it (the status is unavailable). This is
+   what the next start will do; while running, the daemon's own answer (step 4) is shown
+   instead. Unparseable JSON, a `version` other than 1, or a
    wrong type at one of these keys is an error. Unlike paseo the tray does not reject unknown keys; the daemon itself
    reports those when it starts.
 3. **`<home>/paseo.pid`** (`home::Lock`, upstream `pid-lock.ts`): JSON
@@ -206,7 +213,7 @@ which also takes the lifecycle from the lock and the relay from `daemon.get_stat
 | Start   | `paseo daemon start` |
 | Stop    | `paseo daemon stop` |
 | Restart | `paseo daemon restart` |
-| Reload  | `paseo reload` |
+| Reload  | `paseo reload` (`--json` after a password change, see below) |
 | Pair    | `paseo daemon pair --json` (`--relay` after the user consents) |
 
 ## Editing the daemon config
@@ -216,17 +223,84 @@ check (`home::read_config`) when it opens, then runs `paseo daemon config set` (
 `config unset` for an emptied field) for each changed value. The editable fields are one
 table, `FIELDS` in `src/daemon_config.rs`: path,
 label, kind, default shown while the key is unset, and whether a restart is needed. Defaults
-and paths follow <https://paseo.sh/docs/configuration.md> and the `paseo.config.v1` schema.
+and paths follow <https://paseo.sh/docs/configuration.md>, the `paseo.config.v1` schema and
+upstream `config.ts`.
 
 Value handling: text is passed with `--string` (otherwise a value like `6767` is parsed as a
 number); flags as `true`/`false`; the hostnames list as a JSON array (a lone `true` stays the
-boolean); counts as numbers. When `daemon.hostnames` is unset the form shows the legacy
-`daemon.allowedHosts`, as the daemon falls back to it; saving writes `daemon.hostnames`.
+boolean); counts as numbers. Unset keys show what the daemon would use, legacy keys
+included:
 
-Run with `--json`, the command saves the value, and a running daemon reloads it. The result
-lists `appliedPaths` and `restartRequiredPaths`; the window offers a restart only for the
-latter (the daemon decides; for example the bind address and the WebUI need one, the relay does not). `daemon.auth`
-cannot be edited this way; that is why the password is written separately (see below).
+- `daemon.relay.enabled`: on, as above (`COMPAT(relayOptInDefault)`).
+- `daemon.hostnames`: the legacy `daemon.allowedHosts` if `daemon.hostnames` is unset. paseo
+  reads the file that way (`PersistedConfigSchema` folds `allowedHosts` into `hostnames`
+  and drops it), so every `config set`, whatever its path, writes the list back as
+  `daemon.hostnames`. The tray reads, and rolls back, the same folded view
+  (`daemon_config::as_paseo_reads`).
+- `daemon.tools.enabled` (Paseo's tools for agents, default on, applied live): off if the
+  legacy `daemon.mcp.enabled` or `daemon.mcp.injectIntoAgents` is `false`
+  (`COMPAT(legacyToolsConfig)`, until 2027-06-01). Once `daemon.tools.enabled` is set the
+  daemon ignores both legacy keys, MCP endpoint included, so the tray offers only the
+  modern switch and leaves the legacy keys as they are.
+
+### What a save reports
+
+Each command runs with `--json`. paseo v0.22.0 writes `config.json`, then asks a running
+daemon to reload it (upstream CLI `commands/daemon/config.ts`, server
+`DaemonConfigStore.reloadPersisted`). The output is validated once
+(`daemon_config::SetResult`); anything else is an error, never "saved":
+
+- `{"action":"saved","appliedPaths","restartRequiredPaths","overrideControlledPaths",…}`,
+  without `applied`: a running daemon reloaded the whole file. `restartRequiredPaths` lists
+  every path that differs from what the daemon started with, not only this edit's, and is
+  recomputed on each reload.
+- `{"action":"saved","applied":false,…}`, without the three lists: saved only. paseo prints
+  this both when no daemon is running and when it cannot reach a running one.
+- Anything else, a `null` where a key belongs or a mix of the two shapes included, is
+  unrecognised.
+- On failure, stdout holds `{"error":{"code","message","details"}}` and the exit status is
+  1; the tray shows message and code, never `details` (a stack trace).
+
+Over one save's edits (`daemon_config::Saved`), the last one decides whether a running
+daemon took everything, since each reload re-reads the whole file; the restart list is the
+latest live report's; override-decided paths are collected from every report. The window
+then says one of: saved and applied; saved, with a restart needed for the listed paths
+(and a button to restart now); saved, but a launch override (`PASEO_*` variable or flag)
+decides the listed paths (never "applied" then); or saved but taken by no running daemon.
+
+### Rollback
+
+A save is all or nothing. Because paseo writes before it reloads, a failed edit may
+already be on disk: `CONFIG_SAVED_RELOAD_FAILED` exits 1 with the new value saved (an
+extra listen address the daemon cannot parse does this). So on failure the tray does not
+trust exit statuses; it compares `config.json` with a snapshot taken before the save,
+for every path tried, the failed one included (`daemon_config::save`). Snapshot and every
+later read are taken as paseo reads the file (legacy `allowedHosts` folded in, as above),
+so a legacy host list is restored as `daemon.hostnames` rather than unset.
+
+- Newest first, each path is read afresh right before it is touched. If it holds what this
+  save wrote, it is put back through `config set` with the old JSON value (or `config
+  unset` if it was absent). If it holds anything else, someone else changed it meanwhile
+  and it is left alone. If the file cannot be read, nothing is written blind.
+- The file is read back, and only if every path matches the snapshot does the save count
+  as rolled back. Each edit goes through paseo's own read-modify-write of one path, so
+  other keys are never touched.
+
+This narrows, but cannot close, the window for another process's edit: the CLI has no
+compare-and-set, so a change landing between the tray's read and paseo's own write of the
+same path can still be overwritten. The read-back then reports the path rather than
+claiming success.
+
+Whether the daemon runs with the restored file is tracked apart from the file itself.
+Only a restore that comes back with a live reload confirms it (each reload re-reads the
+whole file, so the last restore's counts); `applied: false` cannot, since paseo also
+prints it for a daemon it could not reach, unless the lock confirms no daemon is running
+(`home::stopped`). The outcome (`daemon_config::Rollback`) is shown as: nothing was saved
+(the rollback wrote nothing); nothing was saved and `config.json` was put back; or the
+paths that could not be put back or checked, in which case the window closes its now stale
+form and points at `config.json`. The last two also say when the daemon could not be
+confirmed to have reloaded, since it may then run with some new values. `daemon.auth` cannot be edited through `config set`;
+that is why the password is written separately (see below).
 
 ## Open WebUI
 
@@ -252,26 +326,50 @@ tray (the CLI's own `qr` field is terminal art).
 
 ## Password
 
-`paseo daemon set-password` needs a TTY, so the tray reproduces what it does:
+`paseo daemon set-password` needs a TTY (`PASSWORD_TTY_REQUIRED`), and `paseo daemon
+config set` refuses to edit `daemon.auth`, so the tray reproduces what it writes:
 
 - bcrypt, cost 12, over the plain password (no pre-hashing), stored at
   `daemon.auth.password` in `<home>/config.json` (read with `home::read_config`).
 - All other keys, and their order, are preserved. The file is written to a temporary file
   and renamed; new files get mode `0600` on Unix (on Windows they inherit the home's
   access control, which is private to the user under the profile directory).
+- A home without `config.json` gets paseo's own new-home config
+  (`home::default_config`) plus the password. A file holding only the password would
+  leave `daemon.relay.enabled` out, which starts the daemon with the relay on
+  (`COMPAT(relayOptInDefault)`); upstream's offline `set-password` path has that flaw. An
+  existing file's relay setting, or lack of one, is left alone.
 - bcrypt ignores input past 72 bytes, so longer passwords are rejected.
-- The daemon must be restarted to use the new password.
+
+Then the tray runs `paseo reload --json`, unless the lock, read at that moment rather than
+when the window opened, confirms that no daemon is running (`home::stopped`; a starting or
+unrecognised one is asked too, and a failure offers a restart). Since v0.22.0 the
+daemon reloads `daemon.auth.password` live, with no restart (server
+`DaemonPasswordStore.reloadFromPersisted`), and the report says what happened
+(`password::Outcome`):
+
+- in `appliedPaths`: the daemon requires the new password now;
+- in `overrideControlledPaths`: the daemon was launched with `PASEO_PASSWORD`, which
+  decides instead (only `paseo daemon run` passes it on; `paseo daemon start`, which the
+  tray uses, launches from the persisted config alone);
+- otherwise (a daemon before v0.22.0 lists it in `restartRequiredPaths`), or if the reload
+  fails: saved, and the window offers a restart.
+
+A stopped daemon uses the password from its next start. The tray's own observation is not
+affected: it reaches a v0.22.0 daemon through the owner endpoint, which needs no password.
 
 The scheme mirrors upstream (`packages/cli/src/commands/daemon/set-password.ts` and
 `packages/server/src/server/auth.ts` in the Paseo repo). If paseo changes it, update
-`password.rs`. `paseo daemon config set` refuses to edit `daemon.auth`, which is why this
-is not done through the CLI. The password is never logged.
+`password.rs`. The password is never logged.
 
 ## Limits
 
 - Paseo has `PASEO_*` environment overrides (for example `PASEO_WEB_UI_ENABLED`) that the
-  tray cannot see, so the WebUI display, and the relay display while stopped, reflect the
-  persisted config. While running, the relay display is the daemon's own.
+  tray cannot see. They reach only daemons launched with `paseo daemon run`; `paseo daemon
+  start`, which the tray uses, drops them (upstream `DAEMON_SETTING_ENV_KEYS`). The WebUI
+  display, and the relay display while stopped, reflect the persisted config. While
+  running, the relay display is the daemon's own; while the daemon is unavailable it is
+  "unknown". A save reports the paths an override decides.
 - Observation works on Linux and Windows, over TCP, unix sockets (Unix) and named pipes
   (Windows).
 - The tray never sends a password (`PASEO_PASSWORD`). A password-protected daemon is

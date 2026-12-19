@@ -14,7 +14,8 @@ export component PasswordDialog inherits Window {
     preferred-height: 280px;
     in property <bool> busy;
     in property <bool> success;
-    in property <bool> daemon-running;
+    /// Saved, but the running daemon has to restart to use it.
+    in property <bool> restart-needed;
     in property <string> message;
     in-out property <string> password;
     in-out property <string> confirm;
@@ -55,13 +56,13 @@ export component PasswordDialog inherits Window {
                 enabled: !root.busy;
                 clicked => { root.submit(root.password, root.confirm); }
             }
-            if root.success && root.daemon-running : Button {
+            if root.success && root.restart-needed : Button {
                 text: "Restart daemon now";
                 primary: true;
                 clicked => { root.restart-daemon(); root.dismiss(); }
             }
             if root.success : Button {
-                text: root.daemon-running ? "Later" : "Close";
+                text: root.restart-needed ? "Later" : "Close";
                 clicked => { root.dismiss(); }
             }
         }

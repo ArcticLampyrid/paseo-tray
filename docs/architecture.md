@@ -26,11 +26,11 @@ without any UI or `paseo` process.
 | `pipe.rs`       | Windows only: a named pipe client with connect, read and write timeouts (overlapped I/O), for `rpc.rs`. |
 | `session.rs`    | Windows only: a hidden top-level window that turns logoff and shutdown into a graceful quit. |
 | `watch.rs`      | `notify` watcher on the home (and, on Windows, its parent, which alone sees the home renamed) that wakes the poller when the contents of a file an observation reads (`home::OBSERVED`) change. |
-| `daemon_config.rs` | The table of editable daemon settings, the pure form ⇄ edits logic, and saving edits through the CLI with rollback. Add a setting by adding a `FIELDS` row. |
+| `daemon_config.rs` | The table of editable daemon settings, the pure form ⇄ edits logic, saving edits through the CLI with a rollback verified against `config.json`, and the reload report. Add a setting by adding a `FIELDS` row. |
 | `fsutil.rs`     | Atomic file replacement used for every file the tray writes: owner-only on Unix; on Windows the file inherits its directory's ACL. |
 | `actions.rs`    | The `Action` enum (also the menu-item id), `Dialog`, and `execute` for actions with side effects. |
 | `cli.rs`        | The only code that spawns `paseo`, used for commands only. Owns the program path and the resolved home. |
-| `password.rs`   | Hashes the daemon password and writes it into the daemon config. |
+| `password.rs`   | Hashes the daemon password, writes it into the daemon config and has a running daemon reload it. |
 | `pairing.rs`    | Fetches the pairing offer and renders its QR code. |
 | `config.rs`     | The tray's own settings file, the only persistent state the app owns. |
 | `autostart.rs`  | `LaunchAtLogin` (off, user, admin) and its OS registration: `auto-launch` on Linux and macOS; on Windows an HKCU `Run` value (path quoted) or, for admin, a per-user Task Scheduler task. Transitions undo themselves on failure. |

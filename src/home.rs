@@ -56,19 +56,35 @@ pub fn resolve(configured: Option<&Path>) -> Result<PathBuf> {
         }))
 }
 
-/// Reads `config.json` as `T`; a home without one reads as an empty version-1 config.
-/// Unparseable JSON and versions other than 1 are errors, as they are for paseo itself.
+/// What paseo writes into a home that has no `config.json` (upstream
+/// `DEFAULT_PERSISTED_CONFIG`, `persisted-config.ts`), and so what such a home reads as.
+/// Its explicit `relay.enabled: false` matters: an omitted one means "on" (see `Config`).
+pub fn default_config() -> Value {
+    serde_json::json!({
+        "version": 1,
+        "daemon": {
+            "listen": "127.0.0.1:6767",
+            "cors": { "allowedOrigins": ["https://app.paseo.sh"] },
+            "relay": { "enabled": false }
+        },
+        "app": { "baseUrl": "https://app.paseo.sh" }
+    })
+}
+
+/// Reads `config.json` as `T`; a home without one reads as `default_config()`, as paseo
+/// reads it (`readPersistedConfig` with `defaultsIfMissing`). Unparseable JSON and versions
+/// other than 1 are errors, as they are for paseo itself.
 pub fn read_config<T: DeserializeOwned>(home: &Path) -> Result<T> {
     let path = home.join(CONFIG);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => r#"{"version":1}"#.into(),
+    let invalid = || format!("invalid config in {}", path.display());
+    let config: Value = match fs::read_to_string(&path) {
+        // Editors such as Notepad save a byte order mark, which paseo strips too.
+        Ok(text) => {
+            serde_json::from_str(text.trim_start_matches('\u{feff}')).with_context(invalid)?
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => default_config(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let invalid = || format!("invalid config in {}", path.display());
-    // Editors such as Notepad save a byte order mark, which paseo strips too.
-    let config: Value =
-        serde_json::from_str(text.trim_start_matches('\u{feff}')).with_context(invalid)?;
     let version = config.get("version");
     ensure!(
         version.is_none_or(|v| *v == 1),
@@ -102,7 +118,20 @@ impl Config {
         #[serde(default)]
         struct Daemon {
             listen: Option<String>,
-            relay: Flag,
+            relay: Relay,
+        }
+        /// COMPAT(relayOptInDefault), upstream `config.ts` until 2027-01-31: a config that
+        /// omits the flag starts the daemon with the relay on. Homes paseo creates say `false`
+        /// (`default_config`). An explicit `null` is invalid, as it is for paseo.
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct Relay {
+            enabled: bool,
+        }
+        impl Default for Relay {
+            fn default() -> Self {
+                Relay { enabled: true }
+            }
         }
         #[derive(Deserialize, Default)]
         #[serde(default, rename_all = "camelCase")]
@@ -143,6 +172,12 @@ impl Config {
             log_path: home.join(persisted.log.file.path.unwrap_or("daemon.log".into())),
         })
     }
+}
+
+/// The lock confirms that no daemon runs on this home. A lock that cannot be read or
+/// recognised is not "stopped": a daemon may be running.
+pub fn stopped(home: &Path) -> bool {
+    matches!(Lock::read_live(home), Ok(None))
 }
 
 /// The instance lock a daemon supervisor holds while it runs, completed with its worker's
@@ -314,7 +349,7 @@ fn worker_owner_endpoint(
 
 /// A field that may be missing but is never `null`; with `#[serde(default)]`, missing
 /// reads as `None`.
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
@@ -621,6 +656,48 @@ pub mod tests {
         write(r#"{"version":2}"#);
         let error = format!("{:#}", Config::read(home).unwrap_err());
         assert!(error.contains("unsupported config version 2"), "{error}");
+    }
+
+    /// Upstream `COMPAT(relayOptInDefault)`: only an explicit flag decides; an omitted one
+    /// means on. A home without a config reads as the one paseo would write, relay off.
+    #[test]
+    fn an_omitted_relay_flag_means_on_but_a_missing_config_means_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let relay = || Config::read(home).unwrap().relay_enabled;
+        assert!(!relay(), "no config.json: paseo writes relay.enabled false");
+        let write = |text: &str| fs::write(home.join(CONFIG), text).unwrap();
+        write(r#"{"version":1}"#);
+        assert!(relay(), "omitted");
+        write(r#"{"daemon":{"relay":{}}}"#);
+        assert!(relay(), "omitted inside relay");
+        write(r#"{"daemon":{"relay":{"enabled":false}}}"#);
+        assert!(!relay());
+        write(r#"{"daemon":{"relay":{"enabled":true}}}"#);
+        assert!(relay());
+        write(r#"{"daemon":{"relay":{"enabled":null}}}"#);
+        assert!(Config::read(home).is_err(), "null is invalid, not on");
+        write(r#"{"daemon":{"relay":null}}"#);
+        assert!(Config::read(home).is_err());
+        write(r#"{"version":2}"#);
+        let error = format!("{:#}", Config::read(home).unwrap_err());
+        assert!(error.contains("unsupported config version 2"), "{error}");
+    }
+
+    #[test]
+    fn only_a_lock_that_names_no_live_owner_means_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        assert!(stopped(home), "no lock");
+        write_lock(home, None);
+        assert!(!stopped(home), "starting");
+        write_lock(home, Some("127.0.0.1:1"));
+        assert!(!stopped(home), "running");
+        fs::write(home.join(LOCK), r#"{"pid":null}"#).unwrap();
+        assert!(!stopped(home), "unrecognised: maybe running");
+        let dead = r#"{"pid":2147483647,"startedAt":"x","hostname":"h","uid":1,"listen":null}"#;
+        fs::write(home.join(LOCK), dead).unwrap();
+        assert!(stopped(home), "abandoned");
     }
 
     #[test]

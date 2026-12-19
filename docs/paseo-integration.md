@@ -234,10 +234,15 @@ label, kind, default shown while the key is unset, and whether a restart is need
 and paths follow <https://paseo.sh/docs/configuration.md>, the `paseo.config.v1` schema and
 upstream `config.ts`.
 
-Value handling: text is passed with `--string` (otherwise a value like `6767` is parsed as a
-number); flags as `true`/`false`; the hostnames list as a JSON array (a lone `true` stays the
-boolean); counts as numbers. Unset keys show what the daemon would use, legacy keys
-included:
+Value handling: each edit carries the exact JSON value paseo is to store
+(`daemon_config::Edit`) and passes it as its JSON text, never with `--string`: without that
+flag `config set` stores its argument parsed as JSON (upstream CLI
+`commands/daemon/config.ts`), so `"6767"` stays a string, and a JSON string starts with `"`,
+so one like `-cache` is not taken for an option as its raw text would be. Text and choices
+are strings, a choice only one of its options; flags are booleans; the hostnames list is an
+array (a lone `true` stays the boolean); counts are numbers. A rollback restores the value it
+read the same way. Unset keys show what
+the daemon would use, legacy keys included:
 
 - `daemon.relay.enabled`: on, as above (`COMPAT(relayOptInDefault)`).
 - `daemon.hostnames`: the legacy `daemon.allowedHosts` if `daemon.hostnames` is unset. paseo

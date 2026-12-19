@@ -9,13 +9,13 @@ use crate::{
     autostart::{self, LaunchAtLogin},
     cli::Cli,
     config::{PollInterval, Settings},
-    daemon_config::{self, Field, Form, Group, Kind, FIELDS},
+    daemon_config::{self, Entry, FieldValue, Form, Kind},
     home,
     pairing::{self, Offer},
     password::{self, Password},
     state::{Event, Mutation, MutationKind, TargetId},
     view::DialogView,
-    DaemonDialog, FieldRow, GroupRow, PairDialog, PasswordDialog, SettingsDialog,
+    DaemonDialog, FieldKind, FieldRow, GroupRow, PairDialog, PasswordDialog, SettingsDialog,
 };
 use anyhow::Result;
 use slint::{
@@ -296,26 +296,16 @@ fn load_daemon(dialog: &DaemonDialog, result: Result<Form>, target: TargetId, en
         }
     };
     let wanted = if enable_web_ui {
-        daemon_config::with_flag_on(initial.clone(), "features.webUi.enabled")
+        initial.clone().with_flag_on("features.webUi.enabled")
     } else {
         initial.clone()
     };
-    // `groups[g][f]` is the index into `FIELDS`/`Form`.
-    let layout: Vec<Vec<usize>> = Group::ALL
-        .iter()
-        .map(|g| {
-            (0..FIELDS.len())
-                .filter(|&i| FIELDS[i].group == *g)
-                .collect()
-        })
-        .collect();
-    let groups: Vec<GroupRow> = Group::ALL
-        .iter()
-        .zip(&layout)
-        .map(|(group, indices)| GroupRow {
+    let groups: Vec<GroupRow> = wanted
+        .groups()
+        .map(|(group, entries)| GroupRow {
             title: group.title().into(),
             fields: ModelRc::new(VecModel::from_iter(
-                indices.iter().map(|&i| field_row(&FIELDS[i], &wanted[i])),
+                entries.map(|(id, entry)| field_row(id, entry)),
             )),
         })
         .collect();
@@ -323,17 +313,17 @@ fn load_daemon(dialog: &DaemonDialog, result: Result<Form>, target: TargetId, en
     dialog.set_loading(false);
 
     let state = Rc::new(RefCell::new(wanted));
-    dialog.on_edited({
+    dialog.on_text_edited({
         let state = state.clone();
-        move |g, f, text, checked| {
-            let index = layout[g as usize][f as usize];
-            let value = if matches!(FIELDS[index].kind, Kind::Flag { .. }) {
-                checked.to_string()
-            } else {
-                text.to_string()
-            };
-            state.borrow_mut()[index] = value;
+        move |id, text| {
+            state
+                .borrow_mut()
+                .set(id as usize, FieldValue::Text(text.into()))
         }
+    });
+    dialog.on_flag_toggled({
+        let state = state.clone();
+        move |id, on| state.borrow_mut().set(id as usize, FieldValue::Flag(on))
     });
     let weak = dialog.as_weak();
     dialog.on_save(move || {
@@ -352,18 +342,27 @@ fn load_daemon(dialog: &DaemonDialog, result: Result<Form>, target: TargetId, en
     });
 }
 
-fn field_row(field: &Field, text: &str) -> FieldRow {
-    let (kind, options): (i32, Vec<SharedString>) = match field.kind {
-        Kind::Flag { .. } => (1, vec![]),
-        Kind::Choice { options, .. } => (2, options.iter().map(|o| (*o).into()).collect()),
-        Kind::Text | Kind::List | Kind::Count => (0, vec![]),
+fn field_row(id: usize, entry: &Entry) -> FieldRow {
+    let field = entry.field;
+    let (kind, options): (FieldKind, Vec<SharedString>) = match field.kind {
+        Kind::Flag { .. } => (FieldKind::Checkbox, vec![]),
+        Kind::Choice { options, .. } => (
+            FieldKind::Choice,
+            options.iter().map(|o| (*o).into()).collect(),
+        ),
+        Kind::Text | Kind::List | Kind::Count => (FieldKind::Text, vec![]),
+    };
+    let (text, checked) = match &entry.value {
+        FieldValue::Text(text) => (text.as_str().into(), false),
+        FieldValue::Flag(on) => (SharedString::new(), *on),
     };
     FieldRow {
+        id: id as i32,
         label: field.label.into(),
         hint: field.hint.into(),
         kind,
-        text: text.into(),
-        checked: text == "true",
+        text,
+        checked,
         options: ModelRc::new(VecModel::from(options)),
         restart: field.restart,
     }
@@ -488,6 +487,29 @@ mod tests {
             auto_start: false,
             auto_stop: true,
         }
+    }
+
+    #[test]
+    fn field_rows_carry_their_form_index_and_typed_kind() {
+        let form = daemon_config::read(&serde_json::json!({ "daemon": { "listen": "h:1" } }));
+        let rows: Vec<FieldRow> = form
+            .groups()
+            .flat_map(|(_, entries)| entries.map(|(id, entry)| field_row(id, entry)))
+            .collect();
+        assert!(rows.iter().enumerate().all(|(i, row)| row.id == i as i32));
+        let row = |label: &str| rows.iter().find(|r| r.label == label).unwrap();
+        let listen = row("Bind address");
+        assert_eq!(
+            (listen.kind, listen.text.as_str()),
+            (FieldKind::Text, "h:1")
+        );
+        let tools = row("Paseo tools for agents");
+        assert_eq!((tools.kind, tools.checked), (FieldKind::Checkbox, true));
+        let level = row("Console level");
+        assert_eq!(
+            (level.kind, level.text.as_str()),
+            (FieldKind::Choice, "info")
+        );
     }
 
     #[test]

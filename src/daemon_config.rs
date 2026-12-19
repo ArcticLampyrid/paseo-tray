@@ -1,5 +1,5 @@
-//! The daemon settings the tray can edit: one table (`FIELDS`) drives the dialog, the
-//! reading of `config.json` values and the `paseo daemon config` edits that save them.
+//! The daemon settings the tray can edit: one table (`FIELDS`) drives the dialog's `Form`,
+//! the reading of `config.json` values and the `paseo daemon config` edits that save them.
 //! Paths, defaults and restart needs follow https://paseo.sh/docs/configuration.md and
 //! the `paseo.config.v1` schema.
 
@@ -44,7 +44,7 @@ pub enum Kind {
     Count,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Field {
     pub group: Group,
     pub path: &'static str,
@@ -75,7 +75,7 @@ const fn field(
     }
 }
 
-pub const FIELDS: [Field; 10] = [
+static FIELDS: [Field; 10] = [
     field(
         Group::Network,
         "daemon.listen",
@@ -170,15 +170,64 @@ pub const FIELDS: [Field; 10] = [
     ),
 ];
 
-/// One text per field, in `FIELDS` order (flags are "true"/"false").
-pub type Form = Vec<String>;
+/// What the dialog edits for one field: a checkbox's state, or the text of any other kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldValue {
+    Text(String),
+    Flag(bool),
+}
+
+/// One field with the value the dialog shows for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub field: &'static Field,
+    pub value: FieldValue,
+}
+
+/// Every field, in `FIELDS` order; a field is addressed by its index. Each value matches its
+/// field's kind: `Flag` for a flag, `Text` otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form(Vec<Entry>);
+
+impl Form {
+    /// Replaces the value of field `index`.
+    ///
+    /// Panics if `index` is out of range or `value` does not match the field's kind: either
+    /// is a wiring bug in the caller.
+    pub fn set(&mut self, index: usize, value: FieldValue) {
+        let entry = &mut self.0[index];
+        assert_eq!(
+            matches!(value, FieldValue::Flag(_)),
+            matches!(entry.field.kind, Kind::Flag { .. }),
+            "{}: value of the wrong kind",
+            entry.field.path
+        );
+        entry.value = value;
+    }
+
+    /// The form with the flag at `path` switched on (used by "Enable WebUI…").
+    pub fn with_flag_on(mut self, path: &str) -> Form {
+        if let Some(i) = self.0.iter().position(|e| e.field.path == path) {
+            self.set(i, FieldValue::Flag(true));
+        }
+        self
+    }
+
+    /// The fields of each group in `Group::ALL` order, with their indices.
+    pub fn groups(&self) -> impl Iterator<Item = (Group, impl Iterator<Item = (usize, &Entry)>)> {
+        Group::ALL.into_iter().map(move |group| {
+            let entries = self.0.iter().enumerate();
+            (group, entries.filter(move |(_, e)| e.field.group == group))
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Edit {
+    /// `value` exactly as paseo should store it.
     Set {
         path: &'static str,
-        value: String,
-        literal: bool,
+        value: Value,
     },
     Unset {
         path: &'static str,
@@ -186,25 +235,19 @@ pub enum Edit {
 }
 
 impl Edit {
-    /// `paseo` arguments. `literal` values are passed with `--string`: paseo would
-    /// otherwise parse a value like `6767` as a number.
+    /// `paseo` arguments. `config set` stores its argument parsed as JSON, so the value goes
+    /// as JSON text whatever its type. Not `--string` with the raw text: a string starting
+    /// with `-` would be taken for an option, while a JSON string starts with `"`.
     pub fn args(&self) -> Vec<String> {
-        match self {
-            Edit::Set {
-                path,
-                value,
-                literal,
-            } => {
-                let mut args: Vec<String> =
-                    ["daemon", "config", "set", path].map(String::from).into();
-                args.push(value.clone());
-                if *literal {
-                    args.push("--string".into());
-                }
-                args
-            }
-            Edit::Unset { path } => ["daemon", "config", "unset", path].map(String::from).into(),
-        }
+        let (command, path, value) = match self {
+            Edit::Set { path, value } => ("set", path, Some(value.to_string())),
+            Edit::Unset { path } => ("unset", path, None),
+        };
+        ["daemon", "config", command, path]
+            .map(String::from)
+            .into_iter()
+            .chain(value)
+            .collect()
     }
 
     pub fn path(&self) -> &'static str {
@@ -213,18 +256,10 @@ impl Edit {
         }
     }
 
-    /// The value paseo stores for this edit: as `config set` does, a non-literal value is
-    /// JSON if it parses as JSON, else a string. `None` for an unset.
-    fn stored(&self) -> Option<Value> {
+    /// The value paseo stores for this edit; `None` for an unset.
+    fn stored(&self) -> Option<&Value> {
         match self {
-            Edit::Set {
-                value,
-                literal: true,
-                ..
-            } => Some(Value::String(value.clone())),
-            Edit::Set { value, .. } => {
-                Some(serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.clone())))
-            }
+            Edit::Set { value, .. } => Some(value),
             Edit::Unset { .. } => None,
         }
     }
@@ -234,8 +269,7 @@ impl Edit {
         match value {
             Some(value) => Edit::Set {
                 path,
-                value: value.to_string(),
-                literal: false,
+                value: value.clone(),
             },
             None => Edit::Unset { path },
         }
@@ -246,10 +280,10 @@ fn lookup<'a>(config: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(config, |v, key| v.get(key))
 }
 
-fn text_of(kind: Kind, value: Option<&Value>) -> String {
-    match (kind, value) {
-        (Kind::Flag { .. }, Some(Value::Bool(b))) => b.to_string(),
-        (Kind::Flag { default }, _) => default.to_string(),
+fn value_of(kind: Kind, value: Option<&Value>) -> FieldValue {
+    let text = match (kind, value) {
+        (Kind::Flag { .. }, Some(Value::Bool(b))) => return FieldValue::Flag(*b),
+        (Kind::Flag { default }, _) => return FieldValue::Flag(default),
         (Kind::Choice { options, .. }, Some(Value::String(s))) if options.contains(&s.as_str()) => {
             s.clone()
         }
@@ -263,21 +297,27 @@ fn text_of(kind: Kind, value: Option<&Value>) -> String {
             .join(", "),
         (Kind::Count, Some(Value::Number(n))) => n.to_string(),
         _ => String::new(),
-    }
+    };
+    FieldValue::Text(text)
 }
 
 /// The form for a `config.json` value (as read by `home::ConfigDocument`).
 pub fn read(config: &Value) -> Form {
     let config = as_paseo_reads(config.clone());
-    FIELDS
-        .iter()
-        .map(|f| {
-            let value = lookup(&config, f.path)
-                .cloned()
-                .or_else(|| legacy(&config, f.path));
-            text_of(f.kind, value.as_ref())
-        })
-        .collect()
+    Form(
+        FIELDS
+            .iter()
+            .map(|field| {
+                let value = lookup(&config, field.path)
+                    .cloned()
+                    .or_else(|| legacy(&config, field.path));
+                Entry {
+                    field,
+                    value: value_of(field.kind, value.as_ref()),
+                }
+            })
+            .collect(),
+    )
 }
 
 /// `config.json` as paseo reads it (`PersistedConfigSchema`): the legacy `daemon.allowedHosts`
@@ -306,20 +346,27 @@ fn legacy(config: &Value, path: &str) -> Option<Value> {
     }
 }
 
-fn edit_for(field: &Field, text: &str) -> Result<Edit, String> {
-    let text = text.trim();
-    let set = |value: String, literal| {
+fn edit_for(field: &Field, value: &FieldValue) -> Result<Edit, String> {
+    let set = |value| {
         Ok(Edit::Set {
             path: field.path,
             value,
-            literal,
         })
     };
     let unset = Ok(Edit::Unset { path: field.path });
+    let text = match value {
+        FieldValue::Flag(on) => return set(Value::Bool(*on)),
+        FieldValue::Text(text) => text.trim(),
+    };
     match field.kind {
         Kind::Text if text.is_empty() => unset,
-        Kind::Text | Kind::Choice { .. } => set(text.to_string(), true),
-        Kind::Flag { .. } => set(text.to_string(), false),
+        Kind::Text => set(text.into()),
+        Kind::Choice { options, .. } if options.contains(&text) => set(text.into()),
+        Kind::Choice { options, .. } => Err(format!(
+            "{} must be one of {}",
+            field.label,
+            options.join(", ")
+        )),
         Kind::List => {
             let items: Vec<&str> = text
                 .split(',')
@@ -328,34 +375,36 @@ fn edit_for(field: &Field, text: &str) -> Result<Edit, String> {
                 .collect();
             match items.as_slice() {
                 [] => unset,
-                ["true"] => set("true".into(), false),
-                _ => set(serde_json::to_string(&items).unwrap_or_default(), false),
+                ["true"] => set(Value::Bool(true)),
+                _ => set(items.into()),
             }
         }
         Kind::Count if text.is_empty() => unset,
         Kind::Count => match text.parse::<u32>() {
-            Ok(n) if n > 0 => set(n.to_string(), false),
+            Ok(n) if n > 0 => set(n.into()),
             _ => Err(format!("{} must be a positive whole number", field.label)),
         },
+        Kind::Flag { .. } => unreachable!("{}: a flag's value is a `FieldValue::Flag`", field.path),
+    }
+}
+
+/// The values read the same in the dialog: text equal once trimmed, or the same flag. Not
+/// whether they would be stored alike (`a, b` and `a,b` differ here, as do `3` and `03`).
+fn same(a: &FieldValue, b: &FieldValue) -> bool {
+    match (a, b) {
+        (FieldValue::Text(a), FieldValue::Text(b)) => a.trim() == b.trim(),
+        _ => a == b,
     }
 }
 
 /// The edits that turn `from` into `to`; an error names the first invalid field.
 pub fn edits(from: &Form, to: &Form) -> Result<Vec<Edit>, String> {
-    FIELDS
+    from.0
         .iter()
-        .zip(from.iter().zip(to))
-        .filter(|(_, (a, b))| a.trim() != b.trim())
-        .map(|(field, (_, wanted))| edit_for(field, wanted))
+        .zip(&to.0)
+        .filter(|(a, b)| !same(&a.value, &b.value))
+        .map(|(_, wanted)| edit_for(wanted.field, &wanted.value))
         .collect()
-}
-
-/// `form` with the flag at `path` switched on (used by "Enable WebUI…").
-pub fn with_flag_on(mut form: Form, path: &str) -> Form {
-    if let Some(i) = FIELDS.iter().position(|f| f.path == path) {
-        form[i] = "true".into();
-    }
-    form
 }
 
 /// What a running daemon reported after reloading `config.json` (`paseo reload --json`, and
@@ -622,7 +671,7 @@ fn roll_back(paseo: &mut impl Paseo, before: &Value, tried: &[Edit]) -> Rollback
             continue;
         };
         let (was, is) = (lookup(before, edit.path()), lookup(&now, edit.path()));
-        if is != was && is == edit.stored().as_ref() {
+        if is != was && is == edit.stored() {
             // Only a live reload confirms the daemon took it: `Stored` is also what paseo
             // reports when it cannot reach a running daemon. A failed restore may still have
             // been written (its own reload failing); the read-back decides that.
@@ -662,6 +711,18 @@ mod tests {
         FIELDS.iter().position(|f| f.path == path).unwrap()
     }
 
+    fn at<'a>(form: &'a Form, path: &str) -> &'a FieldValue {
+        &form.0[index(path)].value
+    }
+
+    fn text(text: &str) -> FieldValue {
+        FieldValue::Text(text.into())
+    }
+
+    fn set_to(path: &'static str, value: Value) -> Edit {
+        Edit::Set { path, value }
+    }
+
     #[test]
     fn paths_are_unique() {
         for (i, f) in FIELDS.iter().enumerate() {
@@ -676,11 +737,14 @@ mod tests {
     #[test]
     fn unset_keys_show_their_defaults() {
         let form = read(&json!({}));
-        assert_eq!(form[index("daemon.tools.enabled")], "true");
-        assert_eq!(form[index("features.webUi.enabled")], "false");
-        assert_eq!(form[index("log.console.level")], "info");
-        assert_eq!(form[index("log.file.level")], "trace");
-        assert_eq!(form[index("daemon.listen")], "");
+        assert_eq!(at(&form, "daemon.tools.enabled"), &FieldValue::Flag(true));
+        assert_eq!(
+            at(&form, "features.webUi.enabled"),
+            &FieldValue::Flag(false)
+        );
+        assert_eq!(at(&form, "log.console.level"), &text("info"));
+        assert_eq!(at(&form, "log.file.level"), &text("trace"));
+        assert_eq!(at(&form, "daemon.listen"), &text(""));
     }
 
     #[test]
@@ -689,24 +753,28 @@ mod tests {
             "daemon": { "listen": "0.0.0.0:80", "hostnames": ["a", "b"], "relay": { "enabled": true } },
             "log": { "file": { "rotate": { "maxFiles": 5 } } }
         }));
-        assert_eq!(form[index("daemon.listen")], "0.0.0.0:80");
-        assert_eq!(form[index("daemon.hostnames")], "a, b");
+        assert_eq!(at(&form, "daemon.listen"), &text("0.0.0.0:80"));
+        assert_eq!(at(&form, "daemon.hostnames"), &text("a, b"));
         let legacy = read(&json!({ "daemon": { "allowedHosts": ["old"] } }));
-        assert_eq!(legacy[index("daemon.hostnames")], "old");
-        let both = json!({ "daemon": { "hostnames": ["new"], "allowedHosts": ["old"] } });
-        assert_eq!(read(&both)[index("daemon.hostnames")], "new");
-        assert_eq!(form[index("daemon.relay.enabled")], "true");
-        assert_eq!(form[index("log.file.rotate.maxFiles")], "5");
+        assert_eq!(at(&legacy, "daemon.hostnames"), &text("old"));
+        let both = read(&json!({ "daemon": { "hostnames": ["new"], "allowedHosts": ["old"] } }));
+        assert_eq!(at(&both, "daemon.hostnames"), &text("new"));
+        assert_eq!(at(&form, "daemon.relay.enabled"), &FieldValue::Flag(true));
+        assert_eq!(at(&form, "log.file.rotate.maxFiles"), &text("5"));
+        let any = read(&json!({ "daemon": { "hostnames": true } }));
+        assert_eq!(at(&any, "daemon.hostnames"), &text("true"));
+        let unknown = read(&json!({ "log": { "console": { "level": "loud" } } }));
         assert_eq!(
-            read(&json!({ "daemon": { "hostnames": true } }))[index("daemon.hostnames")],
-            "true"
+            at(&unknown, "log.console.level"),
+            &text("info"),
+            "the default"
         );
     }
 
-    fn changed(path: &str, text: &str) -> Result<Vec<Edit>, String> {
+    fn changed(path: &str, value: FieldValue) -> Result<Vec<Edit>, String> {
         let from = read(&json!({}));
         let mut to = from.clone();
-        to[index(path)] = text.into();
+        to.set(index(path), value);
         edits(&from, &to)
     }
 
@@ -715,25 +783,22 @@ mod tests {
         let form = read(&json!({}));
         assert_eq!(edits(&form, &form), Ok(vec![]));
         assert_eq!(
-            changed("daemon.listen", " 0.0.0.0:6767 "),
-            Ok(vec![Edit::Set {
-                path: "daemon.listen",
-                value: "0.0.0.0:6767".into(),
-                literal: true
-            }])
+            changed("daemon.listen", text(" 0.0.0.0:6767 ")),
+            Ok(vec![set_to("daemon.listen", json!("0.0.0.0:6767"))])
         );
         assert_eq!(
-            changed("daemon.relay.enabled", "true"),
+            changed("daemon.relay.enabled", FieldValue::Flag(true)),
             Ok(vec![]),
             "the default"
         );
         assert_eq!(
-            changed("daemon.relay.enabled", "false"),
-            Ok(vec![Edit::Set {
-                path: "daemon.relay.enabled",
-                value: "false".into(),
-                literal: false
-            }])
+            changed("daemon.relay.enabled", FieldValue::Flag(false)),
+            Ok(vec![set_to("daemon.relay.enabled", json!(false))])
+        );
+        assert_eq!(
+            changed("daemon.listen", text("  ")),
+            Ok(vec![]),
+            "blank stays unset"
         );
     }
 
@@ -741,7 +806,7 @@ mod tests {
     fn emptied_fields_are_unset() {
         let from = read(&json!({ "worktrees": { "root": "/w" } }));
         let mut to = from.clone();
-        to[index("worktrees.root")].clear();
+        to.set(index("worktrees.root"), text(" "));
         assert_eq!(
             edits(&from, &to),
             Ok(vec![Edit::Unset {
@@ -751,49 +816,83 @@ mod tests {
     }
 
     #[test]
+    fn text_that_looks_like_json_stays_a_string() {
+        for value in ["6767", "true", "null", r#"["a"]"#, "-cache"] {
+            let edits = changed("daemon.listen", text(value)).unwrap();
+            assert_eq!(edits, [set_to("daemon.listen", json!(value))]);
+            assert_eq!(
+                edits[0].args(),
+                [
+                    "daemon",
+                    "config",
+                    "set",
+                    "daemon.listen",
+                    &json!(value).to_string()
+                ],
+                "JSON-quoted, without `--string`"
+            );
+        }
+    }
+
+    #[test]
+    fn choices_must_be_an_option() {
+        assert_eq!(
+            changed("log.file.level", text("warn")),
+            Ok(vec![set_to("log.file.level", json!("warn"))])
+        );
+        assert!(changed("log.file.level", text("loud")).is_err());
+    }
+
+    #[test]
     fn lists_become_json_arrays() {
         assert_eq!(
-            changed("daemon.hostnames", "a.test, b.test,"),
-            Ok(vec![Edit::Set {
-                path: "daemon.hostnames",
-                value: r#"["a.test","b.test"]"#.into(),
-                literal: false
-            }])
+            changed("daemon.hostnames", text("a.test, b.test,")),
+            Ok(vec![set_to(
+                "daemon.hostnames",
+                json!(["a.test", "b.test"])
+            )])
         );
         assert_eq!(
-            changed("daemon.hostnames", "true"),
-            Ok(vec![Edit::Set {
-                path: "daemon.hostnames",
-                value: "true".into(),
-                literal: false
-            }])
+            changed("daemon.hostnames", text("true")),
+            Ok(vec![set_to("daemon.hostnames", json!(true))])
+        );
+        assert_eq!(
+            changed("daemon.hostnames", text(" , ")),
+            Ok(vec![Edit::Unset {
+                path: "daemon.hostnames"
+            }]),
+            "no items"
         );
     }
 
     #[test]
     fn counts_must_be_positive() {
-        assert!(changed("log.file.rotate.maxFiles", "0").is_err());
-        assert!(changed("log.file.rotate.maxFiles", "x").is_err());
-        assert!(changed("log.file.rotate.maxFiles", "3").is_ok());
+        assert!(changed("log.file.rotate.maxFiles", text("0")).is_err());
+        assert!(changed("log.file.rotate.maxFiles", text("x")).is_err());
+        assert_eq!(
+            changed("log.file.rotate.maxFiles", text(" 3 ")),
+            Ok(vec![set_to("log.file.rotate.maxFiles", json!(3))])
+        );
     }
 
     #[test]
-    fn edit_args_quote_text_as_strings() {
-        let set = Edit::Set {
-            path: "daemon.listen",
-            value: "6767".into(),
-            literal: true,
-        };
+    #[should_panic(expected = "value of the wrong kind")]
+    fn a_value_must_match_its_field() {
+        read(&json!({})).set(index("daemon.relay.enabled"), text("true"));
+    }
+
+    #[test]
+    fn edit_args_mirror_config_set() {
+        let args = |value| set_to("p", value).args();
+        let set = ["daemon", "config", "set", "p"];
+        assert_eq!(args(json!("6767")), [&set[..], &[r#""6767""#]].concat());
+        assert_eq!(args(json!("true")), [&set[..], &[r#""true""#]].concat());
+        assert_eq!(args(json!("-cache")), [&set[..], &[r#""-cache""#]].concat());
+        assert_eq!(args(json!(6767)), [&set[..], &["6767"]].concat());
+        assert_eq!(args(json!(false)), [&set[..], &["false"]].concat());
         assert_eq!(
-            set.args(),
-            [
-                "daemon",
-                "config",
-                "set",
-                "daemon.listen",
-                "6767",
-                "--string"
-            ]
+            args(json!(["a", "b c"])),
+            [&set[..], &[r#"["a","b c"]"#]].concat()
         );
         assert_eq!(
             Edit::Unset {
@@ -806,78 +905,91 @@ mod tests {
 
     #[test]
     fn enabling_a_flag() {
-        let form = with_flag_on(read(&json!({})), "features.webUi.enabled");
-        assert_eq!(form[index("features.webUi.enabled")], "true");
+        let form = read(&json!({})).with_flag_on("features.webUi.enabled");
+        assert_eq!(at(&form, "features.webUi.enabled"), &FieldValue::Flag(true));
+        assert_eq!(
+            edits(&read(&json!({})), &form),
+            Ok(vec![set_to("features.webUi.enabled", json!(true))])
+        );
     }
+
+    #[test]
+    fn groups_hold_every_field_once_in_order() {
+        let form = read(&json!({}));
+        let groups: Vec<(Group, Vec<usize>)> = form
+            .groups()
+            .map(|(group, entries)| (group, entries.map(|(i, _)| i).collect()))
+            .collect();
+        assert_eq!(
+            groups.iter().map(|(g, _)| *g).collect::<Vec<_>>(),
+            Group::ALL
+        );
+        let indices: Vec<usize> = groups.into_iter().flat_map(|(_, i)| i).collect();
+        assert_eq!(indices, (0..FIELDS.len()).collect::<Vec<_>>());
+        for (group, mut entries) in form.groups() {
+            assert!(entries.all(|(i, e)| e.field.group == group && e.field == &FIELDS[i]));
+        }
+    }
+
     #[test]
     fn relay_and_tools_read_as_paseo_resolves_them() {
+        let on = |form: &Form, path| at(form, path) == &FieldValue::Flag(true);
         let form = read(&json!({}));
-        assert_eq!(form[index("daemon.relay.enabled")], "true", "omitted: on");
-        assert_eq!(form[index("daemon.tools.enabled")], "true");
-        let fresh = read(&home::default_config());
-        assert_eq!(fresh[index("daemon.relay.enabled")], "false");
+        assert!(on(&form, "daemon.relay.enabled"), "omitted: on");
+        assert!(on(&form, "daemon.tools.enabled"));
+        assert!(!on(&read(&home::default_config()), "daemon.relay.enabled"));
 
-        let tools = |config| read(&config)[index("daemon.tools.enabled")].clone();
-        assert_eq!(
-            tools(json!({ "daemon": { "mcp": { "enabled": false } } })),
-            "false"
-        );
-        assert_eq!(
-            tools(json!({ "daemon": { "mcp": { "injectIntoAgents": false } } })),
-            "false"
-        );
-        assert_eq!(
-            tools(json!({ "daemon": { "mcp": { "enabled": true, "injectIntoAgents": true } } })),
-            "true"
-        );
-        assert_eq!(
+        let tools = |config| on(&read(&config), "daemon.tools.enabled");
+        assert!(!tools(json!({ "daemon": { "mcp": { "enabled": false } } })));
+        assert!(!tools(
+            json!({ "daemon": { "mcp": { "injectIntoAgents": false } } })
+        ));
+        assert!(tools(
+            json!({ "daemon": { "mcp": { "enabled": true, "injectIntoAgents": true } } })
+        ));
+        assert!(
             tools(
                 json!({ "daemon": { "tools": { "enabled": true }, "mcp": { "enabled": false } } })
             ),
-            "true",
             "the modern key wins"
         );
-        assert_eq!(
-            tools(json!({ "daemon": { "tools": { "enabled": false } } })),
-            "false"
-        );
+        assert!(!tools(
+            json!({ "daemon": { "tools": { "enabled": false } } })
+        ));
     }
 
     #[test]
     fn switching_tools_writes_the_modern_key_only() {
         let from = read(&json!({ "daemon": { "mcp": { "enabled": false } } }));
         let mut to = from.clone();
-        to[index("daemon.tools.enabled")] = "true".into();
+        to.set(index("daemon.tools.enabled"), FieldValue::Flag(true));
         assert_eq!(
             edits(&from, &to),
-            Ok(vec![Edit::Set {
-                path: "daemon.tools.enabled",
-                value: "true".into(),
-                literal: false
-            }])
+            Ok(vec![set_to("daemon.tools.enabled", json!(true))])
         );
     }
 
     #[test]
-    fn stored_values_mirror_config_set() {
-        let set = |value: &str, literal| Edit::Set {
-            path: "p",
-            value: value.into(),
-            literal,
-        };
-        assert_eq!(set("6767", true).stored(), Some(json!("6767")));
-        assert_eq!(set("6767", false).stored(), Some(json!(6767)));
-        assert_eq!(set(r#"["a"]"#, false).stored(), Some(json!(["a"])));
-        assert_eq!(set("not json", false).stored(), Some(json!("not json")));
+    fn edits_store_and_restore_values_exactly() {
+        assert_eq!(set_to("p", json!("6767")).stored(), Some(&json!("6767")));
         assert_eq!(Edit::Unset { path: "p" }.stored(), None);
         for value in [
             json!("6767"),
+            json!("true"),
             json!(true),
+            json!(6767),
             json!(["a", "b c"]),
             json!({"k": 1}),
         ] {
             let restore = Edit::restoring("p", Some(&value));
-            assert_eq!(restore.stored(), Some(value), "restored exactly");
+            assert_eq!(restore.stored(), Some(&value), "restored exactly");
+        }
+        for (value, arg) in [("6767", r#""6767""#), ("-cache", r#""-cache""#)] {
+            assert_eq!(
+                Edit::restoring("p", Some(&json!(value))).args(),
+                ["daemon", "config", "set", "p", arg],
+                "restored as a JSON string, never an option or a number"
+            );
         }
         assert_eq!(Edit::restoring("p", None), Edit::Unset { path: "p" });
     }
@@ -1058,7 +1170,7 @@ mod tests {
                 anyhow::bail!("rejected");
             }
             self.disk = as_paseo_reads(self.disk.take());
-            put(&mut self.disk, edit.path(), edit.stored());
+            put(&mut self.disk, edit.path(), edit.stored().cloned());
             match step {
                 Step::Live => Ok(live(&[], &[])),
                 Step::Stored => Ok(SetResult::Stored),
@@ -1072,11 +1184,7 @@ mod tests {
     }
 
     fn set(path: &'static str, value: &str) -> Edit {
-        Edit::Set {
-            path,
-            value: value.into(),
-            literal: true,
-        }
+        set_to(path, json!(value))
     }
 
     fn before() -> Value {
@@ -1242,7 +1350,7 @@ mod tests {
     fn other_writers_changes_are_kept() {
         // While `b` is being saved someone else edits `other` and `a`.
         let mut paseo = fake(before(), |edit, disk| {
-            if edit.path() == "b" && edit.stored() == Some(json!("new")) {
+            if edit.path() == "b" && edit.stored() == Some(&json!("new")) {
                 put(disk, "other", Some(json!(2)));
                 put(disk, "a", Some(json!("theirs")));
                 Step::ReloadFails
@@ -1335,11 +1443,7 @@ mod tests {
         let legacy = json!({ "daemon": { "allowedHosts": ["a.test"] }, "b": "old" });
         let mut paseo = fake(legacy.clone(), failing_once("b", Step::ReloadFails));
         let edits = [
-            Edit::Set {
-                path: "daemon.hostnames",
-                value: r#"["b.test"]"#.into(),
-                literal: false,
-            },
+            set_to("daemon.hostnames", json!(["b.test"])),
             set("b", "new"),
         ];
         let failed = save(&mut paseo, &edits).unwrap_err();
@@ -1461,20 +1565,20 @@ mod interop {
         FIELDS.iter().position(|f| f.path == path).unwrap()
     }
 
-    fn change(before: &Form, paths: &[(&str, &str)]) -> Vec<Edit> {
+    fn change(before: &Form, values: Vec<(&str, FieldValue)>) -> Vec<Edit> {
         let mut to = before.clone();
-        for (path, text) in paths {
-            to[index(path)] = text.to_string();
+        for (path, value) in values {
+            to.set(index(path), value);
         }
         edits(before, &to).unwrap()
     }
 
-    fn flipped(form: &Form, path: &str) -> &'static str {
-        if form[index(path)] == "true" {
-            "false"
-        } else {
-            "true"
-        }
+    fn flipped(form: &Form, path: &str) -> bool {
+        form.0[index(path)].value != FieldValue::Flag(true)
+    }
+
+    fn flip(form: &Form, path: &'static str) -> (&'static str, FieldValue) {
+        (path, FieldValue::Flag(flipped(form, path)))
     }
 
     #[test]
@@ -1488,15 +1592,9 @@ mod interop {
             &cli,
             &change(
                 &before,
-                &[
-                    (
-                        "daemon.relay.enabled",
-                        flipped(&before, "daemon.relay.enabled"),
-                    ),
-                    (
-                        "daemon.tools.enabled",
-                        flipped(&before, "daemon.tools.enabled"),
-                    ),
+                vec![
+                    flip(&before, "daemon.relay.enabled"),
+                    flip(&before, "daemon.tools.enabled"),
                 ],
             ),
         )
@@ -1506,12 +1604,9 @@ mod interop {
             &cli,
             &change(
                 &current(),
-                &[
-                    (
-                        "features.webUi.enabled",
-                        flipped(&before, "features.webUi.enabled"),
-                    ),
-                    ("daemon.listen", "127.0.0.1:6797"),
+                vec![
+                    flip(&before, "features.webUi.enabled"),
+                    ("daemon.listen", FieldValue::Text("127.0.0.1:6797".into())),
                 ],
             ),
         )
@@ -1539,18 +1634,16 @@ mod interop {
         };
         let before = config();
         let form = read(&before);
-        let listen = &form[index("daemon.listen")];
-        assert!(!listen.is_empty(), "set daemon.listen on the scratch home");
+        let listen = lookup(&before, "daemon.listen").and_then(Value::as_str);
+        let listen = listen.expect("set daemon.listen on the scratch home");
         let edits = [
             Edit::Set {
                 path: "daemon.autoArchiveAfterMerge",
                 value: flipped(&form, "daemon.autoArchiveAfterMerge").into(),
-                literal: false,
             },
             Edit::Set {
                 path: "daemon.listen",
-                value: format!("{listen}, bogus"),
-                literal: true,
+                value: format!("{listen}, bogus").into(),
             },
         ];
         let mut paseo = Logged {

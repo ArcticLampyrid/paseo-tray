@@ -234,11 +234,14 @@ export component SettingsDialog inherits Window {
     }
 }
 
+export enum FieldKind { text, checkbox, choice }
+
 export struct FieldRow {
+    /// Which field of the form this is; the edit callbacks name it.
+    id: int,
     label: string,
     hint: string,
-    /// 0 text, 1 checkbox, 2 choice.
-    kind: int,
+    kind: FieldKind,
     text: string,
     checked: bool,
     options: [string],
@@ -269,7 +272,8 @@ export component DaemonDialog inherits Window {
     in property <[GroupRow]> groups;
     in-out property <int> current;
     /// The model only holds the initial values; Rust mirrors every edit.
-    callback edited(int, int, string, bool);
+    callback text-edited(int, string);
+    callback flag-toggled(int, bool);
     callback save();
     callback open-config();
     callback restart-daemon();
@@ -302,31 +306,31 @@ export component DaemonDialog inherits Window {
                     visible: gi == root.current;
                     alignment: start;
                     spacing: 10px;
-                    for f[fi] in group.fields : VerticalLayout {
+                    for f in group.fields : VerticalLayout {
                         spacing: 2px;
-                        if f.kind == 1 : CheckBox {
+                        if f.kind == FieldKind.checkbox : CheckBox {
                             text: f.label + (f.restart ? "  ↻" : "");
                             checked: f.checked;
                             enabled: !root.busy;
-                            toggled => { root.edited(gi, fi, "", self.checked); }
+                            toggled => { root.flag-toggled(f.id, self.checked); }
                         }
-                        if f.kind != 1 : HorizontalLayout {
+                        if f.kind != FieldKind.checkbox : HorizontalLayout {
                             spacing: 8px;
                             Text {
                                 text: f.label + (f.restart ? "  ↻" : "");
                                 width: 150px;
                                 vertical-alignment: center;
                             }
-                            if f.kind == 0 : LineEdit {
+                            if f.kind == FieldKind.text : LineEdit {
                                 text: f.text;
                                 enabled: !root.busy;
-                                edited(t) => { root.edited(gi, fi, t, false); }
+                                edited(t) => { root.text-edited(f.id, t); }
                             }
-                            if f.kind == 2 : ComboBox {
+                            if f.kind == FieldKind.choice : ComboBox {
                                 model: f.options;
                                 current-value: f.text;
                                 enabled: !root.busy;
-                                selected(v) => { root.edited(gi, fi, v, false); }
+                                selected(v) => { root.text-edited(f.id, v); }
                             }
                         }
                         if f.hint != "" : Text {

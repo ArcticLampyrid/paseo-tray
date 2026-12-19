@@ -11,7 +11,7 @@ use crate::{
     daemon_config,
     dialogs::{self, Bound, DaemonWindow, PairWindow, PasswordWindow},
     icon::{self, Tone},
-    password,
+    pairing, password,
     state::{update, AppState, Effect, Event, Mutation, Revision, TargetId},
     view::{self, View},
     watch::Watcher,
@@ -305,7 +305,7 @@ impl App {
             Mutation::EnableRelay => {
                 let present = bound(&self.dialogs.pair, target).map(PairWindow::presenter);
                 thread::spawn(move || {
-                    let fetched = dialogs::fetch_offer(&cli, true);
+                    let fetched = pairing::fetch(&cli, true);
                     let outcome = fetched.as_ref().map(drop).map_err(describe);
                     if let Some(present) = present {
                         present(fetched);

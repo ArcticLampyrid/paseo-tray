@@ -25,6 +25,7 @@ slint = { version = "1.19", default-features = false, features = [
     "system-tray",
     "accessibility",
 ] }
+tempfile = "3"
 toml = "1"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 which = "8"
@@ -63,6 +64,3 @@ slint-build = "1.19"
 [profile.release]
 lto = true
 strip = true
-
-[dev-dependencies]
-tempfile = "3"

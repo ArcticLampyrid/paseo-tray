@@ -27,11 +27,11 @@ one daemon mutation at a time, switching targets, applying saved settings) live 
 | `session.rs`    | Windows only: a hidden top-level window that turns logoff and shutdown into a graceful quit. |
 | `watch.rs`      | `notify` watcher on the home (and, on Windows, its parent, which alone sees the home renamed) that wakes the poller when the contents of a file an observation reads (`home::OBSERVED`) change. |
 | `daemon_config.rs` | The table of editable daemon settings, the pure form ⇄ edits logic, saving edits through the CLI with a rollback verified against `config.json`, and the reload report. Add a setting by adding a `FIELDS` row. |
-| `fsutil.rs`     | Atomic file replacement used for every file the tray writes: owner-only on Unix; on Windows the file inherits its directory's ACL. |
+| `fsutil.rs`     | Atomic file replacement used for every file the tray writes: a `tempfile` temp file beside the target, created `0o600` on Unix (an existing target's mode is kept; on Windows the file inherits its directory's ACL), synced, then renamed over the target. A failed write removes its own temp file; a crash mid-write can leave one. Symlinks are written through, dangling or relative ones included; a loop fails, and so does a target that only creating its directory made reachable. |
 | `actions.rs`    | The `Action` enum (also the menu-item id) and the `Intent` it stands for: a `Dialog`, a `LifecycleCommand` (run as a mutation) or an `External` to open with the system handler. |
-| `cli.rs`        | The only code that spawns `paseo`, used for commands only. Owns the program path and the resolved home. |
+| `cli.rs`        | The only code that spawns `paseo`, used for commands only. Owns the program path and the resolved home; a failure paseo reports as JSON is a typed `ReportedError` carrying its `code`. |
 | `password.rs`   | `Password` (validated once, redacted `Debug`, not `Clone`); hashes it, writes it into the daemon config and has a running daemon reload it. |
-| `pairing.rs`    | Fetches the pairing offer and renders its QR code. |
+| `pairing.rs`    | Fetches the pairing offer and renders its QR code into a `PreparedOffer` (a link with its QR code, or relay disabled). |
 | `config.rs`     | The tray's own settings file, the only persistent state the app owns, and `PollInterval`, validated once. A broken file loads as `Settings::fail_safe` plus the reason. |
 | `autostart.rs`  | `LaunchAtLogin` (off, user, admin) and its OS registration: `auto-launch` on Linux and macOS; on Windows an HKCU `Run` value (path quoted) or, for admin, a per-user Task Scheduler task. Transitions undo themselves on failure. |
 | `icon.rs`       | Composes the logo SVG on a status-coloured square and rasterizes it with `resvg`. `Tone::of(Status)` maps status to icon. |

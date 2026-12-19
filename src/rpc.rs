@@ -19,7 +19,7 @@ use serde_json::json;
 use std::{
     fmt,
     io::{self, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
+    net::{Ipv6Addr, TcpStream, ToSocketAddrs},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -42,10 +42,11 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    /// Upstream `parseListenString` (`listeners.ts`) for the lock's formatted `listen`;
-    /// `None` for addresses that are neither `host:port` nor a socket, for empty socket
-    /// targets, which upstream's client refuses, and for pipe targets that are not one
-    /// local pipe.
+    /// Upstream `parseListenString` (`listeners.ts`) for the lock's `listen`, which upstream
+    /// `formatListenTarget` writes from the bound address: a socket target, or `host:port`
+    /// with a non-empty host, bracketed if IPv6, and the real port. `None` for anything
+    /// else: empty socket targets, which upstream's client refuses, pipe targets that are
+    /// not one local pipe, and any other TCP form (port 0, empty or unbracketed IPv6 hosts).
     pub fn parse(listen: &str) -> Option<Endpoint> {
         if let Some(socket) = socket_target(listen) {
             return match socket {
@@ -61,9 +62,27 @@ impl Endpoint {
             }
         }
         let (host, port) = listen.rsplit_once(':')?;
+        // `u16::from_str` would also take `+6767`.
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port: u16 = port.parse().ok().filter(|&port| port != 0)?;
+        let host = match host.strip_prefix('[') {
+            // Only an IPv6 address is bracketed; a zone (`%eth0`) is not taken, as std can
+            // neither parse a named one nor the URL carry it unescaped.
+            Some(bracketed) => {
+                let inner = bracketed.strip_suffix(']')?;
+                inner.parse::<Ipv6Addr>().ok().map(|_| inner)?
+            }
+            None => {
+                let delimiter =
+                    |c: char| c.is_whitespace() || c.is_control() || r"[]:/\?#@".contains(c);
+                Some(host).filter(|host| !host.is_empty() && !host.contains(delimiter))?
+            }
+        };
         Some(Endpoint::Tcp {
-            host: host.trim_start_matches('[').trim_end_matches(']').into(),
-            port: port.parse().ok()?,
+            host: host.into(),
+            port,
         })
     }
 
@@ -182,7 +201,7 @@ fn authority(host: &str, port: u16) -> String {
 /// A wildcard address cannot be connected to; the loopback of its family can.
 fn reachable(host: &str) -> &str {
     match host {
-        "" | "0.0.0.0" => "127.0.0.1",
+        "0.0.0.0" => "127.0.0.1",
         "::" => "::1",
         host => host,
     }
@@ -788,7 +807,11 @@ mod tests {
         );
         assert_eq!(url("0.0.0.0:80").as_deref(), Some("http://127.0.0.1:80"));
         assert_eq!(url("[::]:80").as_deref(), Some("http://[::1]:80"));
-        assert_eq!(url("::1:6767").as_deref(), Some("http://[::1]:6767"));
+        assert_eq!(url("[::1]:6767").as_deref(), Some("http://[::1]:6767"));
+        assert_eq!(
+            url("localhost:6767").as_deref(),
+            Some("http://localhost:6767")
+        );
         assert_eq!(url("unix:///run/p.sock"), None);
         assert_eq!(
             Endpoint::parse("/run/p.sock"),
@@ -798,6 +821,62 @@ mod tests {
         assert_eq!(shown("0.0.0.0:6767"), "0.0.0.0:6767");
         assert_eq!(shown("[::]:80"), "[::]:80");
         assert_eq!(Endpoint::parse("localhost:http"), None);
+    }
+
+    /// `formatListenTarget` writes neither of these, so they are not a daemon's address.
+    #[test]
+    fn malformed_tcp_endpoints_are_unrecognised() {
+        for listen in [
+            "127.0.0.1:0",
+            "[::]:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:",
+            ":6767",
+            "[]:6767",
+            "[::1:6767",
+            "::1]:6767",
+            "[[::1]]:6767",
+            "[::1]]:6767",
+            "::1:6767",
+            "local host:6767",
+            " localhost:6767",
+            "[::1 ]:6767",
+            "127.0.0.1: 6767",
+            "6767",
+            "localhost:+6767",
+            "localhost:-1",
+            "[foo:bar]:6767",
+            "[localhost]:6767",
+            "[127.0.0.1]:6767",
+            "[fe80::1%eth0]:6767",
+            "localhost/path:6767",
+            r"localhost\path:6767",
+            "user@localhost:6767",
+            "localhost?:6767",
+            "localhost#:6767",
+            "local\u{7}host:6767",
+        ] {
+            assert_eq!(Endpoint::parse(listen), None, "{listen:?}");
+        }
+    }
+
+    /// As upstream `parseSocketTarget`, without the empty targets its client refuses.
+    #[test]
+    fn unix_socket_targets_are_kept_as_written() {
+        let unix = |listen: &str| match Endpoint::parse(listen) {
+            Some(Endpoint::Unix(path)) => Some(path),
+            other => {
+                assert_eq!(other, None, "{listen}");
+                None
+            }
+        };
+        assert_eq!(unix("unix:///run/p.sock"), Some("/run/p.sock".into()));
+        assert_eq!(unix("/run/p.sock"), Some("/run/p.sock".into()));
+        assert_eq!(unix("~/p.sock"), Some("~/p.sock".into()));
+        assert_eq!(unix("unix://~/p.sock"), Some("~/p.sock".into()));
+        for listen in ["unix://", "~", "unix://~"] {
+            assert_eq!(unix(listen), None, "{listen}");
+        }
     }
 
     #[test]

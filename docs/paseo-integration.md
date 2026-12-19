@@ -114,6 +114,14 @@ Each observation (`daemon::Observer::observe`) reads, in order:
      as written, as the daemon binds them; an empty one (`unix://`, `pipe://`, `~`) is
      unrecognised, as upstream's client refuses it, and so is a Windows drive path
      (`C:\...`) rather than being read as `host:port` (upstream `parseListenString`).
+     A TCP `listen` must be what upstream `formatListenTarget` writes for the bound
+     address: a port of ASCII digits from 1 to 65535, and either an IPv6 address in
+     brackets (`[::1]:6767`) or a non-empty host with no whitespace, control character
+     or URL delimiter (`[ ] : / ? # @`), as in `127.0.0.1:6767` or `localhost:6767`.
+     Anything else (`:6767`, `::1:6767`, `[::1:6767`, `[localhost]:6767`,
+     `localhost:+6767`, port `0`) is unrecognised rather than guessed at. Known gap: an
+     IPv6 zone (`[fe80::1%eth0]`) is unrecognised too, since std cannot connect to a
+     named one.
      A pipe target is validated once, when parsed, into a `PipeName`, the only form
      `pipe.rs` accepts: it must name exactly one local pipe, so a name that is empty, `.`
      or `..`, or contains `\`, `/` or NUL is unrecognised. The `\\.\pipe\` and
@@ -271,8 +279,9 @@ daemon to reload it (upstream CLI `commands/daemon/config.ts`, server
   this both when no daemon is running and when it cannot reach a running one.
 - Anything else, a `null` where a key belongs or a mix of the two shapes included, is
   unrecognised.
-- On failure, stdout holds `{"error":{"code","message","details"}}` and the exit status is
-  1; the tray shows message and code, never `details` (a stack trace).
+- On failure, stderr (stdout before v0.22.0) holds `{"error":{"code","message","details"}}`
+  and the exit status is 1; the tray shows message and code, never `details` (a stack
+  trace). See `cli::ReportedError` under [Pairing](#pairing).
 
 Over one save's edits (`daemon_config::Saved`), the last one decides whether a running
 daemon took everything, since each reload re-reads the whole file; the restart list is the
@@ -332,8 +341,19 @@ Known gap: forms such as `[::ffff:0.0.0.0]` are not treated as wildcards.
 
 ## Pairing
 
-`paseo daemon pair --json` returns a `url`. With the relay disabled it fails with
-`RELAY_DISABLED`; the dialog then asks for consent and re-runs the command with `--relay`,
+`paseo daemon pair --json` returns a `url` (an empty one counts as none). With the relay
+disabled it exits 1 and writes a flat object to stderr (v0.22.0), after an
+`Offline pairing offer. …` line when the daemon is not running:
+
+```json
+{"code":"RELAY_DISABLED","message":"Relay pairing is disabled for this daemon.","action":"Run paseo daemon pair --relay --json to enable it explicitly."}
+```
+
+Other `--json` failures are written, also to stderr, as the CLI's generic
+`{"error":{"code","message","details"?}}`, pretty-printed; older CLIs wrote it to stdout.
+`cli::ReportedError` reads either form from either stream, keeping `code` and `message`
+(never the `details` stack trace). The tray branches on `code == "RELAY_DISABLED"`, never
+on message text; the dialog then asks for consent and re-runs the command with `--relay`,
 which enables the relay in the daemon config. The QR code is rendered from `url` by the
 tray (the CLI's own `qr` field is terminal art).
 

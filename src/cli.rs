@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use std::{
     ffi::OsString,
+    fmt,
     io::ErrorKind,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -61,8 +62,8 @@ impl Cli {
         )
     }
 
-    /// Runs to completion and returns stdout; a non-zero exit becomes an error
-    /// carrying paseo's own message.
+    /// Runs to completion and returns stdout; a non-zero exit becomes an error carrying
+    /// paseo's own message, a [`ReportedError`] when paseo reported it as JSON.
     pub fn output(&self, args: &[&str]) -> Result<String> {
         let argv = self.argv(args)?;
         let mut command = Command::new(&argv[0]);
@@ -84,15 +85,19 @@ impl Cli {
         if out.status.success() {
             return Ok(stdout);
         }
+        let command = args.join(" ");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let message = json_error(&stdout).unwrap_or_else(|| {
-            [stderr.trim(), stdout.trim()]
-                .into_iter()
-                .find(|s| !s.is_empty())
-                .unwrap_or("no output")
-                .into()
-        });
-        bail!("`paseo {}` failed: {message}", args.join(" "))
+        if let Some(reported) = [&*stderr, &stdout]
+            .into_iter()
+            .find_map(|text| ReportedError::parse(&command, text))
+        {
+            return Err(reported.into());
+        }
+        let message = [stderr.trim(), stdout.trim()]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or("no output");
+        bail!("`paseo {command}` failed: {message}")
     }
 
     pub fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T> {
@@ -102,36 +107,154 @@ impl Cli {
     }
 }
 
-/// With `--json`, paseo reports a failure on stdout as `{"error":{"code","message","details"?}}`
-/// (upstream CLI `output` helpers). `details` is a stack trace, so only code and message are kept.
-fn json_error(stdout: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Failure {
-        error: Reported,
+/// A failure paseo reported itself as JSON, in either of the forms v0.22.0 writes to
+/// stderr with `--json`: the CLI's generic `{"error":{"code","message","details"?}}`
+/// (pretty-printed by its `output` helpers), and the flat `{"code","message","action"?}`
+/// of `daemon pair`, which may follow a diagnostic line. Older CLIs wrote the generic form
+/// to stdout, so both streams are read. `details` is a stack trace, so only code and
+/// message are kept. Callers branch on `code`, never on text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedError {
+    pub command: String,
+    pub code: String,
+    pub message: String,
+}
+
+impl ReportedError {
+    /// The report `text` ends with: a JSON object starting on some line and running to the
+    /// end, after any diagnostic lines.
+    fn parse(command: &str, text: &str) -> Option<ReportedError> {
+        #[derive(serde::Deserialize)]
+        struct Report {
+            code: String,
+            message: String,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Generic { error: Report },
+            Flat(Report),
+        }
+        let starts = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1));
+        let report = starts
+            .filter(|&start| text[start..].trim_start().starts_with('{'))
+            .find_map(|start| serde_json::from_str::<Wire>(&text[start..]).ok())?;
+        let (Wire::Generic { error: report } | Wire::Flat(report)) = report;
+        Some(ReportedError {
+            command: command.into(),
+            code: report.code,
+            message: report.message,
+        })
     }
-    #[derive(serde::Deserialize)]
-    struct Reported {
-        code: String,
-        message: String,
+}
+
+impl fmt::Display for ReportedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ReportedError {
+            command,
+            code,
+            message,
+        } = self;
+        write!(f, "`paseo {command}` failed: {message} ({code})")
     }
-    let Failure { error } = serde_json::from_str(stdout).ok()?;
-    Some(format!("{} ({})", error.message, error.code))
+}
+
+impl std::error::Error for ReportedError {}
+
+/// Stand-ins for `paseo` in tests.
+#[cfg(test)]
+pub mod fake {
+    #[cfg(unix)]
+    use super::*;
+
+    /// What v0.22.0 writes to stderr for `daemon pair --json` with the relay off.
+    pub const RELAY_OFF: &str = r#"{"code":"RELAY_DISABLED","message":"Relay pairing is disabled for this daemon.","action":"Run paseo daemon pair --relay --json to enable it explicitly."}"#;
+
+    /// A `paseo` that exits with `status` after writing `stdout` and `stderr`.
+    #[cfg(unix)]
+    pub fn cli(dir: &Path, status: u8, stdout: &str, stderr: &str) -> Cli {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let script = dir.join("fake-paseo");
+        fs::write(script.with_extension("out"), stdout).unwrap();
+        fs::write(script.with_extension("err"), stderr).unwrap();
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ncat \"$0.out\"\ncat \"$0.err\" >&2\nexit {status}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        Cli::new(&Settings {
+            cli_path: Some(script),
+            home: Some(dir.join("home")),
+            ..Settings::default()
+        })
+        .unwrap()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fake::RELAY_OFF;
 
     #[test]
     fn json_failures_keep_message_and_code_but_not_the_stack() {
-        let stdout = r#"{"error":{"code":"CONFIG_SAVED_RELOAD_FAILED",
-            "message":"Saved; reload failed: boom","details":"Error: at x.js:1"}}"#;
+        let generic = r#"{
+  "error": {
+    "code": "CONFIG_SAVED_RELOAD_FAILED",
+    "message": "Saved; reload failed: boom",
+    "details": "Error: at x.js:1"
+  }
+}
+"#;
+        let reported = ReportedError::parse("daemon config set", generic).unwrap();
         assert_eq!(
-            json_error(stdout).as_deref(),
-            Some("Saved; reload failed: boom (CONFIG_SAVED_RELOAD_FAILED)")
+            reported.to_string(),
+            "`paseo daemon config set` failed: Saved; reload failed: boom \
+             (CONFIG_SAVED_RELOAD_FAILED)"
         );
-        assert_eq!(json_error("plain text"), None);
-        assert_eq!(json_error(r#"{"action":"saved"}"#), None);
+        let flat = format!("Offline pairing offer. Start with: paseo daemon start\n{RELAY_OFF}\n");
+        let reported = ReportedError::parse("daemon pair --json", &flat).unwrap();
+        assert_eq!(
+            (reported.code.as_str(), reported.message.as_str()),
+            (
+                "RELAY_DISABLED",
+                "Relay pairing is disabled for this daemon."
+            )
+        );
+        for text in [
+            "plain text",
+            "RELAY_DISABLED",
+            r#"{"action":"saved"}"#,
+            r#"{"code":"X","message":"m"} trailing"#,
+            "",
+        ] {
+            assert_eq!(ReportedError::parse("x", text), None, "{text:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reported_failures_keep_their_code_through_anyhow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let generic = r#"{"error":{"code":"CONFIG_INVALID","message":"bad"}}"#;
+        for (stdout, stderr) in [("", generic), (generic, ""), ("", RELAY_OFF)] {
+            let error = fake::cli(tmp.path(), 1, stdout, stderr)
+                .output(&["daemon", "x", "--json"])
+                .unwrap_err();
+            let reported = error.downcast_ref::<ReportedError>().unwrap();
+            assert_eq!(reported.command, "daemon x --json");
+            assert_eq!(format!("{error:#}"), reported.to_string());
+        }
+
+        let error = fake::cli(tmp.path(), 1, "", "plain RELAY_DISABLED\n")
+            .output(&["daemon", "pair"])
+            .unwrap_err();
+        assert!(error.downcast_ref::<ReportedError>().is_none());
+        assert_eq!(
+            format!("{error:#}"),
+            "`paseo daemon pair` failed: plain RELAY_DISABLED"
+        );
     }
 
     fn cli(path: &str) -> Cli {

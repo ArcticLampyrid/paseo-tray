@@ -11,16 +11,14 @@ use crate::{
     config::{PollInterval, Settings},
     daemon_config::{self, Entry, FieldValue, Form, Kind},
     home,
-    pairing::{self, Offer},
+    pairing::{self, PreparedOffer},
     password::{self, Password},
     state::{Event, Mutation, MutationKind, TargetId},
     view::DialogView,
     DaemonDialog, FieldKind, FieldRow, GroupRow, PairDialog, PasswordDialog, SettingsDialog,
 };
 use anyhow::Result;
-use slint::{
-    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
-};
+use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 use std::{
     cell::RefCell,
     path::PathBuf,
@@ -128,17 +126,6 @@ fn validate_password(password: &str, confirm: &str) -> Result<Password, &'static
 
 // ---- pairing ----------------------------------------------------------------
 
-/// An offer as fetched, with its QR code. The pixel buffer is `Send`; the `Image` wrapping
-/// it is built on the UI thread.
-pub type Fetched = Result<(Offer, Option<SharedPixelBuffer<Rgba8Pixel>>)>;
-
-pub fn fetch_offer(cli: &Cli, enable_relay: bool) -> Fetched {
-    pairing::fetch(cli, enable_relay).and_then(|offer| match offer {
-        Offer::Ready { url } => pairing::qr_pixels(&url).map(|qr| (Offer::Ready { url }, Some(qr))),
-        Offer::RelayDisabled => Ok((Offer::RelayDisabled, None)),
-    })
-}
-
 pub struct PairWindow {
     target: TargetId,
     dialog: PairDialog,
@@ -159,14 +146,14 @@ impl PairWindow {
             latest: Arc::default(),
         };
         let present = window.presenter();
-        thread::spawn(move || present(fetch_offer(&cli, false)));
+        thread::spawn(move || present(pairing::fetch(&cli, false)));
         Ok(window)
     }
 
     /// Starts a request: shows the dialog loading, and returns what shows its offer. Each
     /// request takes a ticket, and an offer is shown only if its ticket is still the newest,
     /// so a slow earlier request cannot overwrite a later one.
-    pub fn presenter(&self) -> impl FnOnce(Fetched) + Send + 'static {
+    pub fn presenter(&self) -> impl FnOnce(Result<PreparedOffer>) + Send + 'static {
         let ticket = self.latest.fetch_add(1, Ordering::SeqCst) + 1;
         self.dialog.set_loading(true);
         self.dialog.set_message(SharedString::new());
@@ -198,18 +185,18 @@ impl Bound for PairWindow {
     }
 }
 
-fn show_offer(dialog: &PairDialog, fetched: Fetched) {
+fn show_offer(dialog: &PairDialog, fetched: Result<PreparedOffer>) {
     dialog.set_loading(false);
     dialog.set_needs_relay(false);
     dialog.set_message_is_error(false);
     dialog.set_url(SharedString::new());
     match fetched {
-        Ok((Offer::Ready { url }, qr)) => {
+        Ok(PreparedOffer::Ready { url, qr }) => {
             dialog.set_url(url.into());
-            dialog.set_qr(qr.map(Image::from_rgba8).unwrap_or_default());
+            dialog.set_qr(Image::from_rgba8(qr));
             dialog.set_message(SharedString::new());
         }
-        Ok((Offer::RelayDisabled, _)) => {
+        Ok(PreparedOffer::RelayDisabled) => {
             dialog.set_needs_relay(true);
             dialog.set_message(
                 format!(

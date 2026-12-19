@@ -1,15 +1,17 @@
-//! Paseo's own files in its home directory: the instance lock (`paseo.pid`), the persisted
-//! config (`config.json`) and the local credential. Together with the daemon's local RPC
-//! they are the single source of truth for observing the daemon. Each file is validated
-//! here, once, and handed on as typed values.
+//! Paseo's own files in its home directory: the instance lock (`paseo.pid`), the worker's
+//! owner endpoint record (`worker-owner-endpoint.json`), the persisted config
+//! (`config.json`) and the local credential. Together with the daemon's local RPC they are
+//! the single source of truth for observing the daemon. Each file is validated here, once,
+//! and handed on as typed values.
 //!
 //! Formats follow upstream `packages/server/src/server/` in the Paseo repo: `paseo-home.ts`,
-//! `pid-lock.ts`, `persisted-config.ts`, `daemon-files.ts` and `local-credential.ts`.
+//! `pid-lock.ts`, `worker-owner-endpoint.ts`, `persisted-config.ts`, `daemon-files.ts` and
+//! `local-credential.ts`.
 
-use crate::rpc::Endpoint;
+use crate::rpc::{Endpoint, OwnerEndpoint};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use serde_json::Value;
 use std::{
     fmt, fs,
@@ -22,6 +24,9 @@ use std::{
 pub const LOCK: &str = "paseo.pid";
 pub const CONFIG: &str = "config.json";
 pub const CREDENTIAL: &str = "local-credential";
+pub const WORKER_OWNER_ENDPOINT: &str = "worker-owner-endpoint.json";
+/// Every file an observation reads; a change to any of them can change what it sees.
+pub const OBSERVED: [&str; 4] = [LOCK, CONFIG, CREDENTIAL, WORKER_OWNER_ENDPOINT];
 
 /// The daemon home: the `home` setting, else `$PASEO_HOME`, else `~/.paseo`; `~` expanded,
 /// made absolute and normalized as the CLI does (Node's `path.resolve`: lexically, so the
@@ -140,29 +145,50 @@ impl Config {
     }
 }
 
-/// The instance lock a daemon supervisor holds while it runs.
+/// The instance lock a daemon supervisor holds while it runs, completed with its worker's
+/// owner endpoint where the supervisor did not publish one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lock {
-    pub pid: u32,
-    /// An ISO 8601 UTC timestamp (`Date.toISOString`); kept verbatim, as it also identifies
-    /// the instance.
-    pub started_at: String,
+    /// The supervisor's; `daemon.get_status` reports the worker's pid, which differs.
+    stamp: Stamp,
     /// `None` until the daemon has bound its listener.
     pub listen: Option<Endpoint>,
-    boot_id: Option<String>,
+    /// The running worker's, `None` while there is none.
+    server_id: Option<String>,
+    /// Where the daemon admits its owner without a credential; `None` for daemons before
+    /// v0.22.0, and while not listening.
+    pub owner_endpoint: Option<OwnerEndpoint>,
 }
 
 impl Lock {
-    /// The lock of a running daemon; `None` if there is none or its owner is gone.
+    /// The lock of a running daemon; `None` if there is none or its owner is gone. As
+    /// upstream's CLI reads it (`readLiveLock`): `isPidLockOwnerRunning`, then
+    /// `withWorkerOwnerEndpoint`.
     pub fn read_live(home: &Path) -> Result<Option<Lock>> {
+        /// Upstream `parsePidLockInfo`, field for field: a lock of any other shape is
+        /// unrecognised, before anything is concluded from its pid. A stray `null` must not
+        /// pass as an absent field and let a lock read as abandoned.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Raw {
             pid: u32,
             started_at: String,
+            #[serde(rename = "hostname")]
+            _hostname: String,
+            #[serde(rename = "uid")]
+            _uid: f64,
             /// Required, but `null` until the listener is bound.
             #[serde(deserialize_with = "Option::deserialize")]
             listen: Option<String>,
+            /// Optional, and `null` while no worker runs.
+            server_id: Option<String>,
+            #[serde(rename = "desktopManaged", default, deserialize_with = "present")]
+            _desktop_managed: Option<bool>,
+            #[serde(rename = "heartbeat", default, deserialize_with = "only_true")]
+            _heartbeat: Option<()>,
+            #[serde(default, deserialize_with = "present")]
+            owner_endpoint: Option<String>,
+            #[serde(default, deserialize_with = "present")]
             boot_id: Option<String>,
         }
 
@@ -190,35 +216,146 @@ impl Lock {
                 }
             }
         };
-        let lock = Lock {
-            pid: Some(raw.pid)
-                // Never a real daemon's, and as signal targets 0 and negatives mean groups.
-                .filter(|&pid| pid > 0 && i32::try_from(pid).is_ok())
-                .with_context(|| format!("invalid pid in {}", path.display()))?,
-            started_at: raw.started_at,
+        let mut lock = Lock {
+            stamp: Stamp {
+                pid: valid_pid(raw.pid)
+                    .with_context(|| format!("invalid pid in {}", path.display()))?,
+                started_at: raw.started_at,
+                boot_id: raw.boot_id,
+            },
             listen: match raw.listen {
                 None => None,
                 Some(listen) => Some(Endpoint::parse(&listen).with_context(|| {
                     format!("unrecognised address \"{listen}\" in {}", path.display())
                 })?),
             },
-            boot_id: raw.boot_id,
+            // Upstream treats an empty one as none.
+            server_id: raw.server_id.filter(|id| !id.is_empty()),
+            // Upstream drops an empty one, so a lock without one is a lock with none.
+            owner_endpoint: raw
+                .owner_endpoint
+                .filter(|published| !published.is_empty())
+                .map(|published| owner_endpoint(&published, &path))
+                .transpose()?,
         };
-        Ok(lock.owner_running()?.then_some(lock))
+        if !lock.stamp.process_running()? {
+            return Ok(None);
+        }
+        if lock.owner_endpoint.is_none() && lock.listen.is_some() {
+            if let Some(server_id) = &lock.server_id {
+                lock.owner_endpoint = worker_owner_endpoint(home, lock.stamp.pid, server_id)?;
+            }
+        }
+        Ok(Some(lock))
+    }
+}
+
+/// The owner endpoint `path` publishes.
+fn owner_endpoint(published: &str, path: &Path) -> Result<OwnerEndpoint> {
+    OwnerEndpoint::parse(published).with_context(|| {
+        format!(
+            "unrecognised owner endpoint \"{published}\" in {}",
+            path.display()
+        )
+    })
+}
+
+/// Upstream `withWorkerOwnerEndpoint`, for a supervisor from before v0.22.0 that runs a
+/// newer worker after an in-place upgrade: it leaves the owner endpoint out of its lock, so
+/// the worker publishes it in a record of its own. The record counts only while the worker
+/// that wrote it runs under the supervisor holding the lock, serving as `server_id`; a
+/// missing, unparseable, stale or unrelated record is no record. A matching record whose
+/// endpoint is not local IPC, empty included, is an error, never a reason to fall back to
+/// the listener: upstream uses it verbatim, and its connection fails.
+fn worker_owner_endpoint(
+    home: &Path,
+    supervisor: u32,
+    server_id: &str,
+) -> Result<Option<OwnerEndpoint>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Record {
+        pid: u32,
+        supervisor_pid: u32,
+        server_id: String,
+        owner_endpoint: String,
+        started_at: String,
+        #[serde(default, deserialize_with = "present")]
+        boot_id: Option<String>,
     }
 
-    /// Upstream `isPidLockOwnerRunning` (`pid-lock.ts`): a lock written during another boot
-    /// is abandoned however alive its pid looks, since the pid may have been reused.
-    fn owner_running(&self) -> Result<bool> {
+    let path = home.join(WORKER_OWNER_ENDPOINT);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    // Written atomically, so a record that does not parse is not a record (upstream
+    // `readRecord`).
+    let Ok(record) = serde_json::from_str::<Record>(&text) else {
+        return Ok(None);
+    };
+    let Some(pid) = valid_pid(record.pid) else {
+        return Ok(None);
+    };
+    let worker = Stamp {
+        pid,
+        started_at: record.started_at,
+        boot_id: record.boot_id,
+    };
+    if record.supervisor_pid != supervisor
+        || record.server_id != server_id
+        || !worker.process_running()?
+    {
+        return Ok(None);
+    }
+    owner_endpoint(&record.owner_endpoint, &path).map(Some)
+}
+
+/// A field that may be missing but is never `null`; with `#[serde(default)]`, missing
+/// reads as `None`.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+/// A flag that may be missing but is otherwise `true` (upstream's lock `heartbeat`).
+fn only_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<()>, D::Error> {
+    match bool::deserialize(deserializer)? {
+        true => Ok(Some(())),
+        false => Err(serde::de::Error::custom("expected true")),
+    }
+}
+
+/// Never a real process's, and as signal targets 0 and negatives mean groups.
+fn valid_pid(pid: u32) -> Option<u32> {
+    Some(pid).filter(|&pid| pid > 0 && i32::try_from(pid).is_ok())
+}
+
+/// What a record names its writer by: the daemon's lock, the worker's endpoint record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    pid: u32,
+    /// An ISO 8601 UTC timestamp (`Date.toISOString`); kept verbatim, as it also identifies
+    /// the instance.
+    started_at: String,
+    boot_id: Option<String>,
+}
+
+impl Stamp {
+    /// Upstream `isStampedProcessRunning` (`pid-lock.ts`): a record written during another
+    /// boot is abandoned however alive its pid looks, since the pid may have been reused.
+    fn process_running(&self) -> Result<bool> {
         Ok(self.written_during_this_boot()
             && process_alive(self.pid).context("checking whether the daemon process is alive")?)
     }
 
     /// Upstream `writtenDuringThisBoot`: boot ids where both sides have one (Linux), else
-    /// the lock's start time against the boot instant.
+    /// the start time against the boot instant.
     fn written_during_this_boot(&self) -> bool {
         match (&self.boot_id, boot_id()) {
-            (Some(lock), Some(this)) if !lock.is_empty() => lock == this,
+            (Some(stamped), Some(this)) if !stamped.is_empty() => stamped == this,
             _ => !precedes_this_boot(&self.started_at, SystemTime::now(), uptime()),
         }
     }
@@ -366,17 +503,60 @@ impl fmt::Debug for Credential {
 pub mod tests {
     use super::*;
 
+    use serde_json::json;
+
+    /// Now, as upstream stamps records.
+    pub fn now() -> String {
+        DateTime::<Utc>::from(SystemTime::now())
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
     /// A lock owned by this (live) test process.
     pub fn write_lock(home: &Path, listen: Option<&str>) {
-        let lock = serde_json::json!({
+        write_lock_with(home, listen, json!({}));
+    }
+
+    /// A lock owned by this test process, with `fields` added or overriding.
+    pub fn write_lock_with(home: &Path, listen: Option<&str>, fields: Value) {
+        let mut lock = json!({
             "pid": std::process::id(),
-            "startedAt": chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "startedAt": now(),
             "hostname": "test",
             "uid": 1000,
             "listen": listen,
         });
+        lock.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
         fs::write(home.join(LOCK), lock.to_string()).unwrap();
+    }
+
+    /// A worker record published by this (live) test process, with `fields` overriding.
+    pub fn write_worker_record(home: &Path, owner_endpoint: &str, fields: Value) {
+        let mut record = json!({
+            "pid": std::process::id(),
+            "supervisorPid": std::process::id(),
+            "serverId": "srv_test",
+            "ownerEndpoint": owner_endpoint,
+            "startedAt": now(),
+        });
+        if let Some(this) = boot_id() {
+            record["bootId"] = json!(this);
+        }
+        record
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        fs::write(home.join(WORKER_OWNER_ENDPOINT), record.to_string()).unwrap();
+    }
+
+    /// Owner endpoints as this platform's daemon publishes them.
+    pub fn owner_path(name: &str) -> String {
+        if cfg!(windows) {
+            format!(r"\\.\pipe\paseo-owner-{name}")
+        } else {
+            format!("/run/user/1000/paseo/owner-{name}.sock")
+        }
     }
 
     #[test]
@@ -485,6 +665,162 @@ pub mod tests {
         assert!(Lock::read_live(home).is_err(), "listen is required");
         fs::write(home.join(LOCK), "{garbage").unwrap();
         assert!(Lock::read_live(home).is_err(), "unrecognised lock");
+    }
+
+    #[test]
+    fn locks_publish_their_owner_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let owner = owner_path("a");
+        let fields = json!({ "serverId": "srv_test", "ownerEndpoint": owner });
+        write_lock_with(home, Some("127.0.0.1:1"), fields);
+        let lock = Lock::read_live(home).unwrap().unwrap();
+        assert_eq!(lock.listen, Endpoint::parse("127.0.0.1:1"));
+        assert_eq!(lock.owner_endpoint, OwnerEndpoint::parse(&owner));
+        assert!(lock.owner_endpoint.is_some());
+
+        write_lock(home, Some("127.0.0.1:1"));
+        let lock = Lock::read_live(home).unwrap().unwrap();
+        assert_eq!(lock.owner_endpoint, None, "a daemon before v0.22.0");
+        write_lock_with(home, None, json!({ "serverId": null }));
+        let lock = Lock::read_live(home).unwrap().unwrap();
+        assert_eq!((lock.listen, lock.owner_endpoint), (None, None), "starting");
+        write_lock_with(home, Some("127.0.0.1:1"), json!({ "ownerEndpoint": "" }));
+        let lock = Lock::read_live(home).unwrap().unwrap();
+        assert_eq!(
+            lock.owner_endpoint, None,
+            "empty is none, as upstream reads it"
+        );
+
+        for invalid in ["127.0.0.1:6767", "ws://127.0.0.1:6767/ws", "relative.sock"] {
+            write_lock_with(
+                home,
+                Some("127.0.0.1:1"),
+                json!({ "ownerEndpoint": invalid }),
+            );
+            let error = format!("{:#}", Lock::read_live(home).unwrap_err());
+            assert!(error.contains("unrecognised owner endpoint"), "{error}");
+        }
+        write_lock_with(home, Some("127.0.0.1:1"), json!({ "ownerEndpoint": null }));
+        assert!(Lock::read_live(home).is_err(), "never null");
+        write_lock_with(home, Some("127.0.0.1:1"), json!({ "serverId": 1 }));
+        assert!(Lock::read_live(home).is_err(), "wrong type");
+
+        let dead = json!({ "pid": 2147483647, "serverId": "srv_test", "ownerEndpoint": owner });
+        write_lock_with(home, Some("127.0.0.1:1"), dead);
+        assert_eq!(Lock::read_live(home).unwrap(), None, "dead supervisor");
+    }
+
+    /// Upstream `withWorkerOwnerEndpoint`: after an in-place upgrade, an old supervisor's
+    /// lock is completed from its new worker's record, and only from that.
+    #[test]
+    fn an_old_supervisors_lock_is_completed_by_its_workers_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let owner = |home: &Path| Lock::read_live(home).unwrap().unwrap().owner_endpoint;
+        let legacy = json!({ "serverId": "srv_test" });
+        write_lock_with(home, Some("127.0.0.1:1"), legacy.clone());
+        assert_eq!(owner(home), None, "no record");
+
+        write_worker_record(home, &owner_path("w"), json!({}));
+        assert_eq!(
+            owner(home),
+            OwnerEndpoint::parse(&owner_path("w")),
+            "a match"
+        );
+
+        let published = json!({ "serverId": "srv_test", "ownerEndpoint": owner_path("l") });
+        write_lock_with(home, Some("127.0.0.1:1"), published);
+        assert_eq!(
+            owner(home),
+            OwnerEndpoint::parse(&owner_path("l")),
+            "the lock's own comes first"
+        );
+
+        write_lock(home, Some("127.0.0.1:1"));
+        assert_eq!(owner(home), None, "a lock without a server id");
+        write_lock_with(home, None, legacy.clone());
+        assert_eq!(owner(home), None, "a lock that is not listening");
+
+        write_lock_with(home, Some("127.0.0.1:1"), legacy);
+        let ignored = [
+            ("another supervisor", json!({ "supervisorPid": 2147483647 })),
+            ("another server", json!({ "serverId": "srv_other" })),
+            ("a dead worker", json!({ "pid": 2147483647 })),
+            ("pid 0, a group", json!({ "pid": 0 })),
+            ("a wrong type", json!({ "pid": "1" })),
+            ("a null boot id", json!({ "bootId": null })),
+            ("a missing field", json!({ "startedAt": null })),
+        ];
+        // Only provable where this boot is known: by its id (Linux), else by uptime
+        // (Windows); elsewhere a live pid passes, as it does upstream.
+        let before_this_boot = if boot_id().is_some() {
+            Some(json!({ "bootId": "another-boot" }))
+        } else if uptime().is_some() {
+            Some(json!({ "startedAt": "2000-01-01T00:00:00.000Z" }))
+        } else {
+            None
+        };
+        let ignored = ignored
+            .into_iter()
+            .chain(before_this_boot.map(|fields| ("a worker from before this boot", fields)));
+        for (case, fields) in ignored {
+            write_worker_record(home, &owner_path("w"), fields);
+            assert_eq!(owner(home), None, "{case}");
+        }
+        fs::write(home.join(WORKER_OWNER_ENDPOINT), "{garbage").unwrap();
+        assert_eq!(owner(home), None, "unparseable");
+
+        write_worker_record(home, "127.0.0.1:6767", json!({ "serverId": "srv_other" }));
+        assert_eq!(owner(home), None, "an unrelated record is not validated");
+        for invalid in ["127.0.0.1:6767", ""] {
+            write_worker_record(home, invalid, json!({}));
+            let error = format!("{:#}", Lock::read_live(home).unwrap_err());
+            assert!(
+                error.contains("unrecognised owner endpoint"),
+                "{invalid:?}: {error}"
+            );
+        }
+    }
+
+    /// Upstream `parsePidLockInfo`: a lock of the wrong shape is unrecognised before its
+    /// pid is looked at, so it can never read as abandoned (stopped, inviting a start).
+    #[test]
+    fn locks_of_the_wrong_shape_are_unrecognised_even_when_dead() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dead = |fields: Value| {
+            let mut all = json!({ "pid": 2147483647 });
+            all.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            write_lock_with(home, Some("127.0.0.1:1"), all);
+        };
+        dead(json!({ "bootId": "x", "desktopManaged": true, "heartbeat": true }));
+        assert_eq!(Lock::read_live(home).unwrap(), None, "well formed and dead");
+        for (case, fields) in [
+            ("a null boot id", json!({ "bootId": null })),
+            ("a null owner endpoint", json!({ "ownerEndpoint": null })),
+            ("a null desktopManaged", json!({ "desktopManaged": null })),
+            (
+                "a mistyped desktopManaged",
+                json!({ "desktopManaged": "yes" }),
+            ),
+            ("a false heartbeat", json!({ "heartbeat": false })),
+            ("a null heartbeat", json!({ "heartbeat": null })),
+            ("a null hostname", json!({ "hostname": null })),
+            ("a mistyped uid", json!({ "uid": "1000" })),
+            ("a fractional pid", json!({ "pid": 1.5 })),
+        ] {
+            dead(fields);
+            assert!(Lock::read_live(home).is_err(), "{case}");
+        }
+        let no_hostname = r#"{"pid":2147483647,"startedAt":"x","uid":1,"listen":null}"#;
+        fs::write(home.join(LOCK), no_hostname).unwrap();
+        assert!(Lock::read_live(home).is_err(), "hostname is required");
+        let no_uid = r#"{"pid":2147483647,"startedAt":"x","hostname":"h","listen":null}"#;
+        fs::write(home.join(LOCK), no_uid).unwrap();
+        assert!(Lock::read_live(home).is_err(), "uid is required");
     }
 
     #[test]

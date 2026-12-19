@@ -2,9 +2,15 @@
 //!
 //! Protocol, as upstream's client speaks it (`packages/client/src/daemon-client-core.ts`,
 //! `packages/protocol/src/messages.ts` and `packages/server/src/server/websocket-server.ts`):
-//! connect to `ws://<listen>/ws` (or the socket), send `hello` with the local
-//! credential, wait for the `server_info` status, then send `daemon.get_status` requests.
-//! The connection never sends application pings, so the daemon keeps no lease on it.
+//! connect to `ws://<listen>/ws` (or the socket), send `hello`, wait for the `server_info`
+//! status, then send `daemon.get_status` requests. The connection never sends application
+//! pings, so the daemon keeps no lease on it.
+//!
+//! How the tray is admitted depends on the `Route`, as in upstream's CLI
+//! (`packages/cli/src/utils/client.ts`): through the daemon's private owner endpoint
+//! (`packages/server/src/server/owner-ipc.ts`) it is the owner without any credential;
+//! through the advertised listener it presents the local credential, which daemons before
+//! v0.22.0 accept.
 
 use crate::home::Credential;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -182,6 +188,91 @@ fn reachable(host: &str) -> &str {
     }
 }
 
+/// A daemon's private owner IPC endpoint (upstream `startOwnerListener`), where every
+/// connection is admitted as the owner without a credential. Only `parse` makes one, and it
+/// admits nothing but local IPC of this platform's kind: an absolute unix socket path on
+/// Unix (upstream binds a `0600` socket under `$XDG_RUNTIME_DIR` or the temp directory), a
+/// local named pipe on Windows (upstream's `\\.\pipe\paseo-owner-<random>`). Never a TCP
+/// address, a URL or a path relative to anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerEndpoint(
+    /// `Unix` with an absolute path, or `Pipe`; never `Tcp`.
+    Endpoint,
+);
+
+impl OwnerEndpoint {
+    /// The endpoint as the lock (or the worker's record) publishes it, verbatim.
+    pub fn parse(published: &str) -> Option<OwnerEndpoint> {
+        Self::parse_for(published, cfg!(windows))
+    }
+
+    fn parse_for(published: &str, windows: bool) -> Option<OwnerEndpoint> {
+        let transport = if windows {
+            // A bare name would be a pipe too, but upstream always publishes the full path.
+            pipe_prefix(published)?;
+            Endpoint::Pipe(PipeName::parse(published)?)
+        } else {
+            let absolute = published.starts_with('/') && !published.contains('\0');
+            // Absolute, so connecting needs no `~` expansion.
+            absolute.then(|| Endpoint::Unix(published.into()))?
+        };
+        Some(OwnerEndpoint(transport))
+    }
+}
+
+impl fmt::Display for OwnerEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// How to reach a running daemon, and so how it admits the tray. The two never mix: a
+/// daemon that publishes an owner endpoint is only reached there, so a failure is reported
+/// rather than retried, credential and all, on the listener.
+#[derive(Debug, Clone, Copy)]
+pub enum Route<'a> {
+    /// Admitted as the owner by the endpoint itself; `hello` carries no `auth`.
+    Owner(&'a OwnerEndpoint),
+    /// The advertised listener, with the local credential if the daemon wrote one.
+    Legacy(&'a Endpoint, Option<&'a Credential>),
+}
+
+impl fmt::Display for Route<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Route::Owner(endpoint) => write!(f, "the daemon's owner endpoint {endpoint}"),
+            Route::Legacy(endpoint, _) => write!(f, "the daemon at {endpoint}"),
+        }
+    }
+}
+
+/// Connects to the unix socket at `path` within `timeout`. Linux makes a connect to a
+/// socket whose accept queue is full wait for room, for as long as the socket's send
+/// timeout allows (`unix_stream_connect`), and std sets none, so a stuck daemon would stall
+/// the poller. Other Unix kernels refuse such a connect at once.
+#[cfg(target_os = "linux")]
+fn connect_unix(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    use rustix::net::{self, sockopt, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    // Close-on-exec as std's own sockets, so the CLI the tray runs never inherits it.
+    let socket = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    sockopt::set_socket_timeout(&socket, sockopt::Timeout::Send, Some(timeout))?;
+    match net::connect(&socket, &SocketAddrUnix::new(path)?) {
+        Ok(()) => Ok(UnixStream::from(socket)),
+        Err(rustix::io::Errno::AGAIN) => Err(io::ErrorKind::TimedOut.into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn connect_unix(path: &Path, _timeout: Duration) -> io::Result<UnixStream> {
+    UnixStream::connect(path)
+}
+
 /// What the tray needs from `daemon.get_status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DaemonStatus {
@@ -194,8 +285,20 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Connects and completes the hello handshake.
-    pub fn open(endpoint: &Endpoint, credential: Option<&Credential>) -> Result<Connection> {
+    /// Connects and completes the hello handshake. A refusal leads with what to do about
+    /// it, so that it survives the menu's truncation.
+    pub fn open(route: Route<'_>) -> Result<Connection> {
+        Self::handshake(route).map_err(|e| match e.downcast::<Rejected>() {
+            Ok(rejected) => anyhow!(rejected.explain(route)),
+            Err(e) => e.context(format!("cannot reach {route}")),
+        })
+    }
+
+    fn handshake(route: Route<'_>) -> Result<Connection> {
+        let (endpoint, credential) = match route {
+            Route::Owner(OwnerEndpoint(transport)) => (transport, None),
+            Route::Legacy(endpoint, credential) => (endpoint, credential),
+        };
         let (mut stream, url) = match endpoint {
             Endpoint::Tcp { host, port } => {
                 let authority = authority(reachable(host), *port);
@@ -231,7 +334,7 @@ impl Connection {
             #[cfg(unix)]
             Endpoint::Unix(path) => {
                 let path = expand_home(path).context("no home directory")?;
-                let stream = UnixStream::connect(&path)
+                let stream = connect_unix(&path, TIMEOUT)
                     .with_context(|| format!("connecting to {}", path.display()))?;
                 (Stream::Unix(stream), "ws://localhost/ws".into())
             }
@@ -257,8 +360,13 @@ impl Connection {
             "clientId": format!("paseo-tray-{}", std::process::id()),
             "clientType": "cli",
             "protocolVersion": 1,
-            // Only answers to our own requests, no broadcasts.
-            "capabilities": { "explicit_event_subscriptions": true },
+            "capabilities": {
+                // Only answers to our own requests, no broadcasts.
+                "explicit_event_subscriptions": true,
+                // A refused hello is explained in a `hello.rejected` frame, not only in the
+                // close reason.
+                "evolvable_hello_rejection": true,
+            },
         });
         if let Some(credential) = credential {
             hello["auth"] = json!({ "kind": "localCredential", "token": credential.token() });
@@ -322,6 +430,7 @@ impl Connection {
                         .context("unrecognised message from the daemon")?;
                     if let Some(result) = match inbound {
                         Inbound::Session { message } => pick(message),
+                        Inbound::HelloRejected(rejected) => return Err(rejected.into()),
                         Inbound::Other => None,
                     } {
                         return result;
@@ -342,9 +451,50 @@ impl Connection {
 enum Inbound {
     #[serde(rename = "session")]
     Session { message: Session },
+    #[serde(rename = "hello.rejected")]
+    HelloRejected(Rejected),
     #[serde(other)]
     Other,
 }
+
+/// The daemon refused the hello (upstream `WSHelloRejectedMessageSchema`); it closes the
+/// connection next. Holds only what the daemon said, never what the tray sent.
+#[derive(Debug, Deserialize)]
+struct Rejected {
+    reason: String,
+    message: Option<String>,
+}
+
+impl Rejected {
+    /// What to do about it, then what the daemon said.
+    fn explain(&self, route: Route<'_>) -> String {
+        let advice = match (route, self.reason.as_str()) {
+            (_, "incompatible_protocol") => "Incompatible protocol; update paseo-tray or Paseo",
+            // The tray never sends a password. `paseo daemon restart` would keep the
+            // supervisor, which may be the one that leaves the owner endpoint out of the lock.
+            (Route::Legacy(..), "password_required" | "incorrect_password") => {
+                "Password required; stop and start the daemon with Paseo 0.22.0+"
+            }
+            (Route::Owner(_), _) => {
+                "Refused by the owner endpoint; run the tray as the daemon's user"
+            }
+            (Route::Legacy(..), _) => "Refused; see the daemon's log",
+        };
+        let said = match &self.message {
+            Some(message) if !message.is_empty() => format!("{}: {message}", self.reason),
+            _ => self.reason.clone(),
+        };
+        format!("{advice} ({route} refused the tray: {said})")
+    }
+}
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the daemon refused the hello ({})", self.reason)
+    }
+}
+
+impl std::error::Error for Rejected {}
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
@@ -461,65 +611,162 @@ pub mod mock {
         net::TcpListener,
         sync::{
             atomic::{AtomicUsize, Ordering},
-            Arc,
+            Arc, Mutex,
         },
         thread,
     };
-    use tungstenite::Message;
+    use tungstenite::{
+        protocol::{frame::coding::CloseCode, CloseFrame},
+        Message,
+    };
+
+    /// How the stand-in answers.
+    #[derive(Clone)]
+    pub struct Behaviour {
+        /// Announced in `server_info`.
+        pub features: Value,
+        /// Reported by every status answer.
+        pub relay: Value,
+        /// Refuses every hello for this reason, as a password-protected listener does.
+        pub reject: Option<&'static str>,
+        /// Closes a connection after answering this many status requests.
+        pub close_after: Option<usize>,
+        /// Runs before each status answer.
+        pub on_status: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl Behaviour {
+        pub fn new(features: Value, relay: Value) -> Behaviour {
+            Behaviour {
+                features,
+                relay,
+                reject: None,
+                close_after: None,
+                on_status: None,
+            }
+        }
+
+        /// A current daemon with the relay off.
+        pub fn daemon() -> Behaviour {
+            Behaviour::new(json!({ "daemonStatusRpc": true }), json!(null))
+        }
+    }
 
     pub struct Daemon {
+        /// Its address: `host:port`, or a socket path.
         pub listen: String,
         /// Connections accepted so far.
         pub connections: Arc<AtomicUsize>,
+        /// Every hello received so far.
+        pub hellos: Arc<Mutex<Vec<Value>>>,
     }
 
-    /// Serves every connection: checks the hello, announces `features`, then answers each
-    /// status request with `relay` (after an unrelated message the client must skip).
-    pub fn spawn(features: Value, relay: Value) -> Daemon {
+    impl Daemon {
+        pub fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+
+        pub fn hellos(&self) -> Vec<Value> {
+            self.hellos.lock().unwrap().clone()
+        }
+    }
+
+    /// Serves every connection on a loopback TCP port.
+    pub fn spawn(behaviour: Behaviour) -> Daemon {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let listen = listener.local_addr().unwrap().to_string();
+        // The accept loop outlives this call, so it owns the listener.
+        let incoming = std::iter::from_fn(move || Some(listener.accept().map(|(s, _)| s)));
+        accept_all(listen, incoming, behaviour)
+    }
+
+    /// Serves every connection on a unix socket at `path`.
+    #[cfg(unix)]
+    pub fn spawn_unix(path: &std::path::Path, behaviour: Behaviour) -> Daemon {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        let listen = path.display().to_string();
+        // The accept loop outlives this call, so it owns the listener.
+        let incoming = std::iter::from_fn(move || Some(listener.accept().map(|(s, _)| s)));
+        accept_all(listen, incoming, behaviour)
+    }
+
+    fn accept_all<S: Read + Write + Send + 'static>(
+        listen: String,
+        incoming: impl Iterator<Item = std::io::Result<S>> + Send + 'static,
+        behaviour: Behaviour,
+    ) -> Daemon {
         let connections = Arc::new(AtomicUsize::new(0));
-        let counter = connections.clone();
+        let hellos = Arc::new(Mutex::new(Vec::new()));
+        let (counter, seen) = (connections.clone(), hellos.clone());
         thread::spawn(move || {
-            for stream in listener.incoming() {
+            for stream in incoming {
                 counter.fetch_add(1, Ordering::SeqCst);
-                let (features, relay) = (features.clone(), relay.clone());
-                thread::spawn(move || serve(stream.unwrap(), features, relay));
+                let (behaviour, seen) = (behaviour.clone(), seen.clone());
+                thread::spawn(move || serve(stream.unwrap(), &behaviour, &seen));
             }
         });
         Daemon {
             listen,
             connections,
+            hellos,
         }
     }
 
-    pub fn serve(stream: impl Read + Write, features: Value, relay: Value) {
+    /// Serves one connection: checks and records the hello, announces the features (or
+    /// refuses), then answers each status request (after an unrelated message the client
+    /// must skip).
+    pub fn serve(stream: impl Read + Write, behaviour: &Behaviour, hellos: &Mutex<Vec<Value>>) {
         let mut ws = tungstenite::accept(stream).unwrap();
+        let mut answered = 0;
         while let Ok(Message::Text(text)) = ws.read() {
             let request: Value = serde_json::from_str(&text).unwrap();
-            let replies = if request["type"] == "hello" {
+            let hello = request["type"] == "hello";
+            let replies = if hello {
                 assert_eq!(request["protocolVersion"], 1);
+                hellos.lock().unwrap().push(request.clone());
+                if let Some(reason) = behaviour.reject {
+                    // As upstream `rejectHello`: the frame, then a 4401 close.
+                    let frame = json!({ "type": "hello.rejected", "reason": reason,
+                        "accepts": ["password"] });
+                    let _ = ws.send(Message::text(frame.to_string()));
+                    let _ = ws.close(Some(CloseFrame {
+                        code: CloseCode::from(4401),
+                        reason: "Password required".into(),
+                    }));
+                    let _ = ws.flush();
+                    return;
+                }
                 vec![json!({
                     "type": "session",
                     "message": { "type": "status", "payload": {
-                        "status": "server_info", "serverId": "srv_test", "features": features } },
+                        "status": "server_info", "serverId": "srv_test",
+                        "features": behaviour.features } },
                 })]
             } else {
                 let message = &request["message"];
                 assert_eq!(message["type"], "daemon.get_status.request");
                 assert_eq!(message["includeProviders"], false);
+                if let Some(hook) = &behaviour.on_status {
+                    hook();
+                }
                 vec![
                     json!({ "type": "session", "message": { "type": "agent_update", "payload": {} } }),
                     json!({
                         "type": "session",
                         "message": { "type": "daemon.get_status.response", "payload": {
                             "requestId": message["requestId"], "serverId": "srv_test", "pid": 1,
-                            "nodePath": "node", "listen": null, "relay": relay } },
+                            "nodePath": "node", "listen": null, "relay": behaviour.relay } },
                     }),
                 ]
             };
             for reply in replies {
                 if ws.send(Message::text(reply.to_string())).is_err() {
+                    return;
+                }
+            }
+            if !hello {
+                answered += 1;
+                if behaviour.close_after == Some(answered) {
                     return;
                 }
             }
@@ -556,20 +803,20 @@ mod tests {
     #[test]
     fn tries_every_address_a_name_resolves_to() {
         // `localhost` resolves to both families; the daemon listens on IPv4 only.
-        let daemon = mock::spawn(json!({ "daemonStatusRpc": true }), json!(null));
+        let daemon = mock::spawn(mock::Behaviour::daemon());
         let port = daemon.listen.rsplit_once(':').unwrap().1;
         let endpoint = Endpoint::parse(&format!("localhost:{port}")).unwrap();
-        assert!(Connection::open(&endpoint, None).is_ok());
+        assert!(Connection::open(Route::Legacy(&endpoint, None)).is_ok());
     }
 
     #[test]
     fn asks_for_status_repeatedly_over_one_connection() {
-        let daemon = mock::spawn(
+        let daemon = mock::spawn(mock::Behaviour::new(
             json!({ "daemonStatusRpc": true }),
             json!({ "enabled": true }),
-        );
+        ));
         let endpoint = Endpoint::parse(&daemon.listen).unwrap();
-        let mut connection = Connection::open(&endpoint, None).unwrap();
+        let mut connection = Connection::open(Route::Legacy(&endpoint, None)).unwrap();
         for _ in 0..3 {
             assert_eq!(
                 connection.status().unwrap(),
@@ -578,16 +825,14 @@ mod tests {
                 }
             );
         }
-        assert_eq!(
-            daemon.connections.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        assert_eq!(daemon.connections(), 1);
     }
 
     #[test]
     fn a_daemon_without_the_status_rpc_is_refused() {
-        let daemon = mock::spawn(json!({}), json!(null));
-        let error = Connection::open(&Endpoint::parse(&daemon.listen).unwrap(), None)
+        let daemon = mock::spawn(mock::Behaviour::new(json!({}), json!(null)));
+        let endpoint = Endpoint::parse(&daemon.listen).unwrap();
+        let error = Connection::open(Route::Legacy(&endpoint, None))
             .err()
             .unwrap();
         assert!(format!("{error:#}").contains("does not offer the status RPC"));
@@ -603,7 +848,12 @@ mod tests {
             assert!(Endpoint::is_socket(&listen));
             let endpoint = Endpoint::parse(&listen).unwrap();
             assert_eq!(endpoint.http_url(), None);
-            let error = format!("{:#}", Connection::open(&endpoint, None).err().unwrap());
+            let error = format!(
+                "{:#}",
+                Connection::open(Route::Legacy(&endpoint, None))
+                    .err()
+                    .unwrap()
+            );
             let expected = if cfg!(windows) {
                 format!("connecting to {missing}")
             } else {
@@ -680,16 +930,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn speaks_over_unix_sockets() {
-        use std::os::unix::net::UnixListener;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("daemon.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            mock::serve(stream, json!({ "daemonStatusRpc": true }), json!(null));
-        });
+        mock::spawn_unix(&path, mock::Behaviour::daemon());
         let endpoint = Endpoint::parse(&format!("unix://{}", path.display())).unwrap();
-        let mut connection = Connection::open(&endpoint, None).unwrap();
+        let mut connection = Connection::open(Route::Legacy(&endpoint, None)).unwrap();
         assert_eq!(
             connection.status().unwrap(),
             DaemonStatus {
@@ -717,7 +962,8 @@ mod tests {
         std::thread::spawn(move || {
             accept(&server);
             let relay = json!({ "enabled": true });
-            mock::serve(server, json!({ "daemonStatusRpc": true }), relay);
+            let behaviour = mock::Behaviour::new(json!({ "daemonStatusRpc": true }), relay);
+            mock::serve(server, &behaviour, &Default::default());
         });
         // Both spellings name the same pipe.
         let path = path.to_string();
@@ -726,7 +972,8 @@ mod tests {
             Endpoint::parse(&format!("pipe://{name}")).map(|e| e.to_string()),
             Some(format!("pipe://{path}"))
         );
-        let mut connection = Connection::open(&Endpoint::parse(&path).unwrap(), None).unwrap();
+        let endpoint = Endpoint::parse(&path).unwrap();
+        let mut connection = Connection::open(Route::Legacy(&endpoint, None)).unwrap();
         for _ in 0..3 {
             assert_eq!(
                 connection.status().unwrap(),
@@ -749,7 +996,10 @@ mod tests {
             std::thread::sleep(TIMEOUT * 3);
         });
         let start = Instant::now();
-        let error = Connection::open(&Endpoint::Pipe(path), None).err().unwrap();
+        let endpoint = Endpoint::Pipe(path);
+        let error = Connection::open(Route::Legacy(&endpoint, None))
+            .err()
+            .unwrap();
         let elapsed = start.elapsed();
         assert!(elapsed < TIMEOUT * 2, "{elapsed:?}: {error:#}");
         assert!(
@@ -759,11 +1009,175 @@ mod tests {
         drop(silent);
     }
 
+    /// A daemon that stops accepting must not hang a poll: Linux would otherwise wait for
+    /// room in its accept queue indefinitely.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_unix_socket_fails_within_the_timeout() {
+        use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("owner.sock");
+        let listener = net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        net::bind(&listener, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        // A backlog of 0 holds one connection that is never accepted, then is full.
+        net::listen(&listener, 0).unwrap();
+        let _queued = UnixStream::connect(&path).unwrap();
+        let owner = OwnerEndpoint::parse(path.to_str().unwrap()).unwrap();
+        let start = Instant::now();
+        let error = Connection::open(Route::Owner(&owner)).err().unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < TIMEOUT * 2, "{elapsed:?}: {error:#}");
+        assert!(elapsed >= TIMEOUT / 2, "it did wait: {elapsed:?}");
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    }
+
     #[test]
     fn unreachable_daemons_fail_fast() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         drop(listener);
-        assert!(Connection::open(&Endpoint::parse(&address).unwrap(), None).is_err());
+        let endpoint = Endpoint::parse(&address).unwrap();
+        assert!(Connection::open(Route::Legacy(&endpoint, None)).is_err());
+    }
+
+    #[test]
+    fn owner_endpoints_are_local_ipc_only() {
+        let unix = |published| OwnerEndpoint::parse_for(published, false);
+        let socket = "/run/user/1000/paseo/owner-0123456789abcdef.sock";
+        assert_eq!(
+            unix(socket),
+            Some(OwnerEndpoint(Endpoint::Unix(socket.into())))
+        );
+        let pipe = r"\\.\pipe\paseo-owner-0123456789abcdef0123456789abcdef";
+        let windows = |published| OwnerEndpoint::parse_for(published, true);
+        assert_eq!(
+            windows(pipe).map(|owner| owner.to_string()),
+            Some(format!("pipe://{pipe}"))
+        );
+        for published in [
+            "",
+            "127.0.0.1:6767",
+            "localhost:6767",
+            "ws://127.0.0.1:6767/ws",
+            "unix:///run/p.sock",
+            "pipe://paseo-owner",
+            "~/p.sock",
+            "relative/p.sock",
+            "/run/p\0.sock",
+            pipe,
+        ] {
+            assert_eq!(unix(published), None, "{published:?} on Unix");
+        }
+        for published in [
+            "",
+            "127.0.0.1:6767",
+            "/run/p.sock",
+            "paseo-owner",
+            "pipe://paseo-owner",
+            r"\\.\pipe\",
+            r"\\.\pipe\a\b",
+            r"\\server\pipe\paseo-owner",
+            r"C:\paseo\owner",
+        ] {
+            assert_eq!(windows(published), None, "{published:?} on Windows");
+        }
+    }
+
+    /// A malformed local credential cannot matter on the owner route: there is no slot for
+    /// one, so the caller never reads it.
+    #[cfg(unix)]
+    #[test]
+    fn the_owner_route_sends_no_credential() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("owner.sock");
+        let daemon = mock::spawn_unix(&path, mock::Behaviour::daemon());
+        let owner = OwnerEndpoint::parse(path.to_str().unwrap()).unwrap();
+        let mut connection = Connection::open(Route::Owner(&owner)).unwrap();
+        assert!(connection.status().is_ok());
+        let hellos = daemon.hellos();
+        assert_eq!(hellos.len(), 1);
+        assert!(hellos[0].get("auth").is_none(), "{}", hellos[0]);
+        assert_eq!(hellos[0]["capabilities"]["evolvable_hello_rejection"], true);
+    }
+
+    #[test]
+    fn the_legacy_route_presents_the_local_credential() {
+        let tmp = tempfile::tempdir().unwrap();
+        let token = "A".repeat(43);
+        std::fs::write(tmp.path().join(crate::home::CREDENTIAL), &token).unwrap();
+        let credential = Credential::read(tmp.path()).unwrap().unwrap();
+        let daemon = mock::spawn(mock::Behaviour::daemon());
+        let endpoint = Endpoint::parse(&daemon.listen).unwrap();
+        Connection::open(Route::Legacy(&endpoint, Some(&credential))).unwrap();
+        Connection::open(Route::Legacy(&endpoint, None)).unwrap();
+        let hellos = daemon.hellos();
+        assert_eq!(
+            hellos[0]["auth"],
+            json!({ "kind": "localCredential", "token": token })
+        );
+        assert!(hellos[1].get("auth").is_none(), "without the file, no auth");
+    }
+
+    #[test]
+    fn a_rejected_hello_is_explained_without_the_credential() {
+        let tmp = tempfile::tempdir().unwrap();
+        let token = format!("secret_{}", "A".repeat(36));
+        std::fs::write(tmp.path().join(crate::home::CREDENTIAL), &token).unwrap();
+        let credential = Credential::read(tmp.path()).unwrap().unwrap();
+        for reason in ["password_required", "incorrect_password"] {
+            let daemon = mock::spawn(mock::Behaviour {
+                reject: Some(reason),
+                ..mock::Behaviour::daemon()
+            });
+            let endpoint = Endpoint::parse(&daemon.listen).unwrap();
+            let route = Route::Legacy(&endpoint, Some(&credential));
+            let error = format!("{:#}", Connection::open(route).err().unwrap());
+            assert!(
+                error.starts_with("Password required; stop and start the daemon"),
+                "the advice comes first: {error}"
+            );
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+        let daemon = mock::spawn(mock::Behaviour {
+            reject: Some("incompatible_protocol"),
+            ..mock::Behaviour::daemon()
+        });
+        let endpoint = Endpoint::parse(&daemon.listen).unwrap();
+        let error = format!(
+            "{:#}",
+            Connection::open(Route::Legacy(&endpoint, None))
+                .err()
+                .unwrap()
+        );
+        assert!(
+            error.starts_with("Incompatible protocol; update paseo-tray or Paseo"),
+            "{error}"
+        );
+    }
+
+    /// Daemons that predate `hello.rejected` only close; the close reason still says why.
+    #[test]
+    fn a_bare_close_still_says_why() {
+        use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            let _ = ws.read();
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::from(4401),
+                reason: "Password required".into(),
+            }));
+            while ws.read().is_ok() {}
+        });
+        let endpoint = Endpoint::parse(&address).unwrap();
+        let error = format!(
+            "{:#}",
+            Connection::open(Route::Legacy(&endpoint, None))
+                .err()
+                .unwrap()
+        );
+        assert!(error.contains("4401: Password required"), "{error}");
     }
 }

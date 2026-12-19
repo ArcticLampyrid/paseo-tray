@@ -21,11 +21,11 @@ without any UI or `paseo` process.
 | `ui/app.slint`  | The password, pairing and settings dialogs. |
 | `dialogs.rs`    | Wires the dialogs. Blocking work runs on threads and returns through `upgrade_in_event_loop`. |
 | `daemon.rs`     | `Snapshot` (unavailable, or the config plus stopped/starting/running) and the `Observer` that produces one per poll, keeping its RPC connection between polls. |
-| `home.rs`       | Paseo's files in the home: resolution, `config.json`, the `paseo.pid` lock and its liveness, the local credential. Validates them once; the only reader of those files. |
-| `rpc.rs`        | `Endpoint` (a listen address made connectable) and the local WebSocket `Connection` (hello, `daemon.get_status`). |
+| `home.rs`       | Paseo's files in the home: resolution, `config.json`, the `paseo.pid` lock and its liveness, completed from `worker-owner-endpoint.json` after an in-place upgrade, the local credential (read only for the legacy route). Validates them once; the only reader of those files apart from `watch.rs`, which compares their raw bytes. |
+| `rpc.rs`        | `Endpoint` (a listen address made connectable), `OwnerEndpoint` (the daemon's private owner IPC), the `Route` between them and the local WebSocket `Connection` (hello, `daemon.get_status`). |
 | `pipe.rs`       | Windows only: a named pipe client with connect, read and write timeouts (overlapped I/O), for `rpc.rs`. |
 | `session.rs`    | Windows only: a hidden top-level window that turns logoff and shutdown into a graceful quit. |
-| `watch.rs`      | `notify` watcher on the home (and, on Windows, its parent, which alone sees the home renamed) that wakes the poller when the lock or config contents change. |
+| `watch.rs`      | `notify` watcher on the home (and, on Windows, its parent, which alone sees the home renamed) that wakes the poller when the contents of a file an observation reads (`home::OBSERVED`) change. |
 | `daemon_config.rs` | The table of editable daemon settings, the pure form ⇄ edits logic, and saving edits through the CLI with rollback. Add a setting by adding a `FIELDS` row. |
 | `fsutil.rs`     | Atomic file replacement used for every file the tray writes: owner-only on Unix; on Windows the file inherits its directory's ACL. |
 | `actions.rs`    | The `Action` enum (also the menu-item id), `Dialog`, and `execute` for actions with side effects. |

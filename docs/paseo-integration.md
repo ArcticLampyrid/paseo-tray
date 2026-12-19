@@ -29,8 +29,17 @@ Each observation (`daemon::Observer::observe`) reads, in order:
    wrong type at one of these keys is an error. Unlike paseo the tray does not reject unknown keys; the daemon itself
    reports those when it starts.
 3. **`<home>/paseo.pid`** (`home::Lock`, upstream `pid-lock.ts`): JSON
-   `{ pid, startedAt, listen, bootId?, … }`; `listen` must be present (`null` or an
-   address). Missing means no daemon. The supervisor writes the file in place, so an empty
+   `{ pid, startedAt, hostname, uid, listen, serverId?, desktopManaged?, heartbeat?,
+   ownerEndpoint?, bootId? }`, checked field for field as upstream `parsePidLockInfo` does
+   before anything is concluded from the pid: `pid` a positive integer, `hostname` a
+   string, `uid` a number, `listen` present (`null` or an address), `serverId` missing,
+   `null` or a string, `desktopManaged` missing or a boolean, `heartbeat` missing or
+   `true`, `ownerEndpoint` and `bootId` missing or a string. Anything else, a stray `null`
+   included, is unrecognised rather than an absent field, so a malformed lock never reads
+   as abandoned (**stopped**, which would invite a start). An empty `ownerEndpoint` counts
+   as missing, as upstream reads it. `pid` is the
+   **supervisor's**; `daemon.get_status` reports the **worker's** `pid`, which differs and
+   is never compared with it. Missing means no daemon. The supervisor writes the file in place, so an empty
    or unparseable read is retried twice, 10 ms apart (upstream `readPidLock` retries too);
    still empty then means no daemon, still unparseable is an error. The owner is
    live (upstream `isPidLockOwnerRunning`) if the lock was written during this boot and
@@ -44,8 +53,42 @@ Each observation (`daemon::Observer::observe`) reads, in order:
    - no live lock: **stopped**
    - live lock, `listen: null`: **starting** (`not_ready` in `paseo daemon status`)
    - live lock with `listen`: **running**, then step 4.
-4. **Local RPC** (`rpc::Connection`), only while running, for the live relay state:
-   - Connect to the lock's `listen`, parsed once into `rpc::Endpoint`: `ws://<host:port>/ws`
+
+   **The owner endpoint** (paseo v0.22.0 and later, upstream `owner-ipc.ts`) is where the
+   daemon admits its owner without any credential: a `0600` unix socket under
+   `$XDG_RUNTIME_DIR/paseo/` (or `<tmp>/paseo-<uid>/`) on Unix, a random
+   `\\.\pipe\paseo-owner-<hex>` on Windows. It is validated once into
+   `rpc::OwnerEndpoint`, which admits only an absolute socket path on Unix and only a full
+   local pipe path on Windows: never a TCP address, a URL or a relative path. Anything else
+   in the lock is an error (**unavailable**), as is a malformed lock.
+
+   **`<home>/worker-owner-endpoint.json`** (upstream `worker-owner-endpoint.ts`,
+   `withWorkerOwnerEndpoint`): after an in-place upgrade, a supervisor up to v0.21.6 keeps
+   running and spawns a v0.22.0 worker, but leaves `ownerEndpoint` out of its lock. The
+   worker then publishes `{ pid, supervisorPid, serverId, ownerEndpoint, startedAt,
+   bootId? }` itself. Only for a live lock with a `listen` and a `serverId` but no
+   `ownerEndpoint`, the record is read, and its `ownerEndpoint` used only if
+   `supervisorPid` is the lock's `pid`, `serverId` is the lock's, and the worker is live by
+   the same rule as the lock's owner (this boot, pid alive; pid 0 and negatives never
+   are). A missing, unparseable, mistyped, stale or unrelated record is no record (the
+   lock's own route applies); a matching record whose endpoint is not local IPC (empty
+   included: upstream uses it verbatim, and fails) is an error, never the listener; an
+   unexpected read error is an error. The lock's own `ownerEndpoint` always
+   wins.
+4. **Local RPC** (`rpc::Connection`), only while running, for the live relay state. The
+   route (`rpc::Route`) follows the lock, as in upstream's CLI (`utils/client.ts`):
+   - **`Owner`**, when there is an owner endpoint: connect to it (unix socket or named
+     pipe, as below). The endpoint itself admits the tray as the owner, so `hello` carries
+     no `auth` and `local-credential` is not even read: a stale or malformed one cannot
+     break this route. A failure here is reported; the tray never falls back to the
+     listener, which on a password-protected v0.22.0 daemon refuses local clients anyway.
+   - **`Legacy`**, otherwise (daemons before v0.22.0): connect to the listener and present
+     the local credential, as below.
+
+   In both, the shown address (`State::Running`'s endpoint, the WebUI URL) is the lock's
+   `listen`, never the owner endpoint.
+   - Connect to the owner endpoint, or to the lock's `listen`, parsed once into
+     `rpc::Endpoint`: `ws://<host:port>/ws`
      (wildcard hosts become the loopback of their family: `0.0.0.0` → `127.0.0.1`,
      `::` → `::1`; every address a name resolves to is tried within the timeout, each with
      an equal share of what is left, since Windows takes about 2 s to refuse a loopback
@@ -75,10 +118,21 @@ Each observation (`daemon::Observer::observe`) reads, in order:
      cancelled (`CancelIoEx`) and collected before it returns `TimedOut`. A closed
      server end reads as the end of the stream.
    - Send `{"type":"hello","clientId":"paseo-tray-<pid>","clientType":"cli",
-     "protocolVersion":1,"capabilities":{"explicit_event_subscriptions":true},
-     "auth":{"kind":"localCredential","token":…}}`. The token is `<home>/local-credential`,
+     "protocolVersion":1,"capabilities":{"explicit_event_subscriptions":true,
+     "evolvable_hello_rejection":true},"auth":{"kind":"localCredential","token":…}}`.
+     `auth` is only sent on the legacy route: the token is `<home>/local-credential`,
      trimmed, and must be 43 base64url characters (upstream `readLocalCredential`);
      anything else is an error. Without the file `auth` is omitted. It is never logged.
+   - A refused hello arrives as `{"type":"hello.rejected","reason":…,"message"?:…}`
+     (asked for with `evolvable_hello_rejection`), followed by a close: code 4401 for
+     `password_required` and `incorrect_password`, 4003 for `incompatible_protocol`
+     (upstream `rejectHello`). The error leads with what to do, so it survives the menu's
+     80-character cut, then says which route refused and why: on the legacy route
+     `password_required` or `incorrect_password` means the daemon needs a password, so
+     *Password required; stop and start the daemon with Paseo 0.22.0+* (`paseo daemon
+     restart` keeps the supervisor, which may be the old one). It holds only what the
+     daemon said, never the token. Daemons that send no frame still give their close code
+     and reason.
    - Wait for `{"type":"session","message":{"type":"status","payload":{"status":"server_info",…}}}`
      and require `payload.features.daemonStatusRpc`.
    - Ask `{"type":"session","message":{"type":"daemon.get_status.request",
@@ -87,12 +141,23 @@ Each observation (`daemon::Observer::observe`) reads, in order:
      `includeProviders: false` matters: provider availability costs the daemon hundreds of
      milliseconds. An `rpc_error` with that `requestId` is a failure. Other messages are
      skipped.
-   - Each step has the CLI's 1.5 s timeout.
+   - Each step has the CLI's 1.5 s timeout, connecting included. On Linux a connect to a
+     unix socket whose accept queue is full waits for room for as long as the socket's
+     send timeout allows, and std sets none, so the tray makes the socket itself (`rustix`)
+     with that timeout as its send timeout; other Unix kernels refuse such a connect at
+     once.
 
-   The connection stays open between polls while the same lock (same pid, start time and
-   address) is live. It never sends application pings, so the daemon's 45 s lease on
-   pinging clients does not apply. If a reused connection fails, the tray reconnects
-   once; any failure on a fresh connection is final for that poll.
+   The connection stays open between polls while the same lock (same pid, start time,
+   address, server id and effective owner endpoint, the worker's record included) is
+   live, so a new owner endpoint means a new connection. It never sends application pings,
+   so the daemon's 45 s lease on pinging clients does not apply. If a reused connection
+   fails, the tray reconnects once; any failure on a fresh connection is final for that
+   poll. A restarted worker under the same supervisor may bind the same owner socket path,
+   which is exactly this case.
+5. **The lock again.** The answer counts only if the lock it was asked through still
+   stands, read and resolved as in step 3; otherwise the daemon was replaced mid-poll and
+   the status is unavailable until the next poll, which the lock's change triggers
+   (upstream `status.ts`, `DAEMON_REPLACED`).
 
 Any failure along the way (CLI missing, unreadable config or lock, unreachable or
 incompatible daemon, refused credential) makes the status **unavailable**, with the
@@ -108,10 +173,15 @@ which also takes the lifecycle from the lock and the relay from `daemon.get_stat
   renames and deletions, as the earlier raw inotify mask did (opens and read-only closes
   are left out, or reading the files would wake the check itself); on Windows, which
   reports no closes, creations, modifications, renames and deletions. Events for files
-  other than `paseo.pid`, `config.json` and `local-credential` (the daemon's log above
-  all) are dropped in `notify`'s callback. The first relevant event opens a 5 ms window
-  that folds the rest of the burst; then the three files' contents are compared with
-  what was last seen, and only a real change wakes the poller. This skips the daemon's
+  other than those an observation reads (`home::OBSERVED`: `paseo.pid`, `config.json`,
+  `local-credential` and `worker-owner-endpoint.json`; the daemon's log above all) are
+  dropped in `notify`'s callback. The first relevant event opens a 5 ms window that folds
+  the rest of the burst; then the same files' raw bytes are compared with what was last
+  seen, and only a real change wakes the poller. The watcher only compares bytes; what a
+  file means is the poll's business (`local-credential`, say, is only read, and
+  validated, on the legacy route, but a change to it still wakes a poll). One list drives both the filter and the
+  comparison, so they cannot drift apart. The owner socket itself lives outside the home
+  and is not watched; the lock and the worker's record name it. This skips the daemon's
   lock heartbeat, which touches `paseo.pid` every 30 s without changing it (upstream
   `startPidLockHeartbeat`).
 - **When the home goes.** If the home itself is removed or moved (even if a new
@@ -204,5 +274,8 @@ is not done through the CLI. The password is never logged.
   persisted config. While running, the relay display is the daemon's own.
 - Observation works on Linux and Windows, over TCP, unix sockets (Unix) and named pipes
   (Windows).
-- A daemon that needs a password but has no local credential for the tray shows as
-  unavailable; the tray does not send `PASEO_PASSWORD`.
+- The tray never sends a password (`PASEO_PASSWORD`). A password-protected daemon is
+  observed through its owner endpoint (v0.22.0 and later) or with the local credential
+  (earlier versions); without either it shows as unavailable, with the reason.
+- The tray must run as the daemon's user: the owner socket is private to it (`0600` in a
+  `0700` directory), and the owner pipe admits only that user, Administrators and SYSTEM.

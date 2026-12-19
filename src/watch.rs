@@ -1,4 +1,5 @@
-//! Wakes the poller when the daemon's lock, config or credential changes on disk, so starts,
+//! Wakes the poller when a file an observation reads (`home::OBSERVED`: the daemon's lock,
+//! its worker's owner endpoint record, config or credential) changes on disk, so starts,
 //! stops and config edits made outside the tray show within milliseconds rather than at the
 //! next poll.
 //!
@@ -28,7 +29,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WATCHED: [&str; 3] = [home::LOCK, home::CONFIG, home::CREDENTIAL];
+/// Both the names events are filtered by and the contents compared, so the two agree.
+const WATCHED: [&str; home::OBSERVED.len()] = home::OBSERVED;
 /// Events arrive once a write is complete; this only folds a burst (a replace, a start)
 /// into one check. Counted from the first event, so a steady stream cannot postpone it.
 const SETTLE: Duration = Duration::from_millis(5);
@@ -228,7 +230,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a == b
 }
 
-fn contents(home: &Path) -> [Option<Vec<u8>>; 3] {
+fn contents(home: &Path) -> [Option<Vec<u8>>; WATCHED.len()] {
     WATCHED.map(|name| fs::read(home.join(name)).ok())
 }
 
@@ -363,6 +365,40 @@ mod tests {
         assert!(changes.recv_timeout(Duration::from_secs(2)).is_ok());
         assert!(!watcher.is_running(), "retired by the time it reports");
         wait_until_retired(&watcher);
+    }
+
+    /// How upstream's worker publishes and withdraws its owner endpoint record: written to
+    /// a temporary file and renamed over, then unlinked.
+    #[test]
+    fn the_worker_owner_endpoint_record_is_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (_watcher, changes) = watch(home);
+        let publish = |text: &str| {
+            let temporary = home.join(format!(".{}.1.tmp", home::WORKER_OWNER_ENDPOINT));
+            fs::write(&temporary, text).unwrap();
+            fs::rename(&temporary, home.join(home::WORKER_OWNER_ENDPOINT)).unwrap();
+        };
+        publish(r#"{"pid":1}"#);
+        assert!(
+            changes.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "created"
+        );
+        publish(r#"{"pid":2}"#);
+        assert!(
+            changes.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "replaced"
+        );
+        publish(r#"{"pid":2}"#);
+        assert!(
+            changes.recv_timeout(Duration::from_millis(300)).is_err(),
+            "replaced by the same contents"
+        );
+        fs::remove_file(home.join(home::WORKER_OWNER_ENDPOINT)).unwrap();
+        assert!(
+            changes.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "removed"
+        );
     }
 
     /// Reading the files must not count as an event, or the check would wake itself.

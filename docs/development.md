@@ -49,11 +49,13 @@ the home from `PASEO_TRAY_TEST_HOME`.
 
 ## Password interoperability test
 
-An ignored test writes a hash into a scratch home so a real daemon can be tried against it:
+An ignored test writes a hash into a scratch home so a real daemon can be tried against it.
+Name it exactly: a bare `--ignored` would also run the other interop tests, some of which
+edit the daemon config.
 
 ```sh
 PASEO_TRAY_TEST_HOME=/tmp/paseo-scratch PASEO_TRAY_TEST_PASSWORD=pw \
-  cargo test -- --ignored
+  cargo test -- --ignored password::interop
 paseo daemon start --home /tmp/paseo-scratch
 PASEO_PASSWORD=pw paseo --host 127.0.0.1:6799 ls      # accepted
 PASEO_PASSWORD=wrong paseo --host 127.0.0.1:6799 ls   # "Incorrect password"
@@ -67,6 +69,15 @@ real files and RPC, then reports per-poll latency and CPU over 1000 polls:
 ```sh
 PASEO_TRAY_TEST_HOME=/tmp/paseo-scratch cargo test --release -- --ignored --nocapture daemon::interop
 ```
+
+Run it with and without a password (set one with the password test above, then
+`paseo daemon restart --home /tmp/paseo-scratch`): since v0.22.0 a password-protected daemon's listener refuses
+local clients, so only the owner endpoint route passes. To try the in-place-upgrade route
+(`worker-owner-endpoint.json`) without an old supervisor, copy the running scratch home's
+`paseo.pid` without `ownerEndpoint`, its `config.json` and `worker-owner-endpoint.json`
+into a second scratch directory and point the test at that; without the record it must
+report the listener's refusal, with it it must read running. Nothing is written to the
+daemon's own home.
 
 ## Daemon config interoperability test
 

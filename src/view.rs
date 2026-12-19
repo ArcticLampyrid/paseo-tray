@@ -175,6 +175,33 @@ mod tests {
         assert_eq!(v, view(&state), "same state, same view: nothing to redraw");
     }
 
+    /// The advice must survive the cut, however long the address.
+    #[test]
+    fn a_refused_connection_shows_what_to_do() {
+        use crate::rpc::{mock, Connection, Endpoint, Route};
+        let daemon = mock::spawn(mock::Behaviour {
+            reject: Some("password_required"),
+            ..mock::Behaviour::daemon()
+        });
+        let endpoint = Endpoint::parse(&daemon.listen).unwrap();
+        let error = Connection::open(Route::Legacy(&endpoint, None))
+            .err()
+            .unwrap();
+        let mut state = AppState::new(
+            Settings::default(),
+            Some(crate::autostart::LaunchAtLogin::Off),
+        );
+        // As `Observer::observe` reports it.
+        state.snapshot = Some(Snapshot::Unavailable(format!("{error:#}")));
+        let line = view(&state).error_line;
+        assert!(
+            line.starts_with(
+                "Error: Password required; stop and start the daemon with Paseo 0.22.0+"
+            ),
+            "{line}"
+        );
+    }
+
     #[test]
     fn summarize_truncates_on_char_boundaries() {
         assert_eq!(summarize(&"错".repeat(200)).chars().count(), 81);

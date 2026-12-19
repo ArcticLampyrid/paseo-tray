@@ -12,7 +12,11 @@ export component PasswordDialog inherits Window {
     title: "Set daemon password";
     preferred-width: 360px;
     preferred-height: 280px;
+    /// This dialog's save runs.
     in property <bool> busy;
+    /// No daemon command or save runs and the tray is not quitting, so one may start.
+    /// Off until the app first renders the dialog.
+    in property <bool> idle;
     in property <bool> success;
     /// Saved, but the running daemon has to restart to use it.
     in property <bool> restart-needed;
@@ -38,7 +42,11 @@ export component PasswordDialog inherits Window {
                 input-type: InputType.password;
                 text <=> root.confirm;
                 enabled: !root.busy;
-                accepted => { root.submit(root.password, root.confirm); }
+                accepted => {
+                    if root.idle {
+                        root.submit(root.password, root.confirm);
+                    }
+                }
             }
         }
         Message { text: root.message; error: !root.success; }
@@ -53,12 +61,13 @@ export component PasswordDialog inherits Window {
             if !root.success : Button {
                 text: root.busy ? "Saving…" : "Save";
                 primary: true;
-                enabled: !root.busy;
+                enabled: root.idle;
                 clicked => { root.submit(root.password, root.confirm); }
             }
             if root.success && root.restart-needed : Button {
                 text: "Restart daemon now";
                 primary: true;
+                enabled: root.idle;
                 clicked => { root.restart-daemon(); root.dismiss(); }
             }
             if root.success : Button {
@@ -73,6 +82,9 @@ export component PairDialog inherits Window {
     title: "Pair a device";
     preferred-width: 380px;
     in property <bool> loading: true;
+    /// No daemon command or save runs and the tray is not quitting, so one may start.
+    /// Off until the app first renders the dialog.
+    in property <bool> idle;
     in property <string> message;
     in property <bool> message-is-error;
     in property <bool> needs-relay;
@@ -125,7 +137,7 @@ export component PairDialog inherits Window {
             if root.needs-relay : Button {
                 text: "Enable relay";
                 primary: true;
-                enabled: !root.loading;
+                enabled: root.idle && !root.loading;
                 clicked => { root.enable-relay(); }
             }
             Button { text: "Close"; clicked => { root.dismiss(); } }
@@ -208,7 +220,11 @@ export component DaemonDialog inherits Window {
     preferred-width: 640px;
     preferred-height: 420px;
     in property <bool> loading: true;
+    /// This dialog's save runs.
     in property <bool> busy;
+    /// No daemon command or save runs and the tray is not quitting, so one may start.
+    /// Off until the app first renders the dialog.
+    in property <bool> idle;
     in property <bool> success;
     /// The configuration could not be read.
     in property <bool> failed;
@@ -310,12 +326,13 @@ export component DaemonDialog inherits Window {
             if !root.done : Button {
                 text: root.busy ? "Saving…" : "Save";
                 primary: true;
-                enabled: !root.busy && !root.loading;
+                enabled: root.idle && !root.loading;
                 clicked => { root.save(); }
             }
             if root.success && root.restart-needed : Button {
                 text: "Restart daemon now";
                 primary: true;
+                enabled: root.idle;
                 clicked => { root.restart-daemon(); root.dismiss(); }
             }
             if root.done : Button {

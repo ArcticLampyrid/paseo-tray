@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{ensure, Result};
 
 /// What the tray shows. A `Snapshot` only yields `Running`, `Starting`, `Stopped` and
-/// `Unavailable`; the transitional ones are overlaid by `state::AppState` while a command runs.
+/// `Unavailable`; `view::status` overlays the transitional ones while a command runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Checking,

@@ -12,9 +12,33 @@ use std::path::Path;
 
 const BCRYPT_COST: u32 = 12;
 /// bcrypt ignores input past this many bytes.
-pub const MAX_PASSWORD_BYTES: usize = 72;
+const MAX_PASSWORD_BYTES: usize = 72;
 
 const PATH: &str = "daemon.auth.password";
+
+/// A password the daemon can take: not empty, and within what bcrypt reads. Its `Debug`
+/// is redacted and it is not `Clone`, so it moves from the dialog to the worker that hashes
+/// it without being logged or kept in `state::AppState`.
+#[derive(PartialEq, Eq)]
+pub struct Password(String);
+
+impl Password {
+    pub fn new(text: String) -> Result<Password, &'static str> {
+        if text.is_empty() {
+            Err("Password cannot be empty")
+        } else if text.len() > MAX_PASSWORD_BYTES {
+            Err("Password is too long (at most 72 bytes)")
+        } else {
+            Ok(Password(text))
+        }
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(<redacted>)")
+    }
+}
 
 /// What became of a saved password.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,8 +98,8 @@ impl Outcome {
 /// is running. Decided now, not when the dialog opened: a daemon started meanwhile must not
 /// be left without the password, and an unknown one is asked (failing that, a restart is
 /// offered).
-pub fn save(cli: &Cli, password: &str) -> Result<Outcome> {
-    set_password(cli.home(), password)?;
+pub fn save(cli: &Cli, password: &Password) -> Result<Outcome> {
+    set_password(cli.home(), &password.0)?;
     if home::stopped(cli.home()) {
         return Ok(Outcome::Saved);
     }
@@ -108,6 +132,17 @@ mod tests {
 
     fn on_disk(home: &Path) -> Value {
         serde_json::from_str(&fs::read_to_string(home.join(home::CONFIG)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_password_is_validated_once_and_never_printed() {
+        assert_eq!(
+            Password::new(String::new()),
+            Err("Password cannot be empty")
+        );
+        assert!(Password::new("x".repeat(MAX_PASSWORD_BYTES + 1)).is_err());
+        let password = Password::new("s3cret".into()).unwrap();
+        assert!(!format!("{password:?}").contains("s3cret"));
     }
 
     fn hash_in(config: &Value) -> &str {
@@ -385,6 +420,7 @@ mod interop {
             ..Default::default()
         })
         .unwrap();
+        let password = super::Password::new(password).unwrap();
         assert_eq!(super::save(&cli, &password).unwrap(), super::Outcome::Live);
     }
 }

@@ -1,7 +1,10 @@
 # Configuration
 
 Use **Configuration → Settings…** in the tray menu. Changes apply immediately, without
-restarting the tray.
+restarting the tray. Changing the CLI path or daemon home switches to another daemon: its
+windows (password, pairing, daemon settings) close. That save is refused while a daemon
+command or save is running or the tray is quitting: nothing is saved, and the Settings
+window stays open and says why.
 
 Settings are stored in `~/.config/paseo-tray/config.toml` on Linux and
 `%APPDATA%\paseo-tray\config.toml` on Windows (the platform's config directory

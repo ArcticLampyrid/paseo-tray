@@ -1,12 +1,13 @@
-//! User-triggerable actions and their side effects.
+//! What the menu asks for, and the side effects that need no reducer bookkeeping.
+//!
+//! A menu item is an `Action`; `Action::intent` says what it means. Daemon commands are
+//! `LifecycleCommand`s, which `state::update` runs as mutations; opening something with the
+//! system handler is an `External`, which changes nothing and runs here.
 
-use crate::{
-    cli::Cli,
-    daemon::{Snapshot, Status},
-    home,
-};
-use anyhow::{bail, Context, Result};
+use crate::{cli::Cli, daemon::Snapshot, home};
+use anyhow::{Context, Result};
 
+/// A menu item. Its id is the variant name (`id`/`from_id`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Start,
@@ -24,6 +25,15 @@ pub enum Action {
     Quit,
 }
 
+/// What choosing an `Action` means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    Open(Dialog),
+    Command(LifecycleCommand),
+    OpenExternal(External),
+    Quit,
+}
+
 /// Windows the tray can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialog {
@@ -35,6 +45,23 @@ pub enum Dialog {
     Daemon {
         enable_web_ui: bool,
     },
+}
+
+/// A `paseo` command that changes the daemon's lifecycle or makes it reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleCommand {
+    Start,
+    Stop,
+    Restart,
+    Reload,
+}
+
+/// Something opened with the system handler. Read-only: it changes nothing in the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum External {
+    WebUi,
+    DaemonConfig,
+    Log,
 }
 
 impl Action {
@@ -63,62 +90,59 @@ impl Action {
         Self::ALL.into_iter().find(|a| a.id() == id)
     }
 
-    /// The transitional status shown while this action's command runs. Exactly the
-    /// actions that change the daemon have one.
-    pub fn busy_status(self) -> Option<Status> {
+    pub fn intent(self) -> Intent {
         match self {
-            Action::Start => Some(Status::Starting),
-            Action::Stop => Some(Status::Stopping),
-            Action::Restart => Some(Status::Restarting),
-            Action::Reload => Some(Status::Reloading),
-            _ => None,
-        }
-    }
-
-    pub fn dialog(self) -> Option<Dialog> {
-        match self {
-            Action::SetPassword => Some(Dialog::Password),
-            Action::Pair => Some(Dialog::Pair),
-            Action::OpenSettings => Some(Dialog::Settings),
-            Action::OpenDaemonSettings => Some(Dialog::Daemon {
+            Action::Start => Intent::Command(LifecycleCommand::Start),
+            Action::Stop => Intent::Command(LifecycleCommand::Stop),
+            Action::Restart => Intent::Command(LifecycleCommand::Restart),
+            Action::Reload => Intent::Command(LifecycleCommand::Reload),
+            Action::SetPassword => Intent::Open(Dialog::Password),
+            Action::Pair => Intent::Open(Dialog::Pair),
+            Action::OpenSettings => Intent::Open(Dialog::Settings),
+            Action::OpenDaemonSettings => Intent::Open(Dialog::Daemon {
                 enable_web_ui: false,
             }),
-            Action::EnableWebUi => Some(Dialog::Daemon {
+            Action::EnableWebUi => Intent::Open(Dialog::Daemon {
                 enable_web_ui: true,
             }),
-            _ => None,
+            Action::OpenWebUi => Intent::OpenExternal(External::WebUi),
+            Action::OpenDaemonConfig => Intent::OpenExternal(External::DaemonConfig),
+            Action::OpenLog => Intent::OpenExternal(External::Log),
+            Action::Quit => Intent::Quit,
         }
     }
 }
 
-/// Runs an action's side effect. Dialog and quit actions are handled by the app.
-pub fn execute(action: Action, cli: &Cli, snapshot: Option<&Snapshot>) -> Result<()> {
-    match action {
-        Action::Start => cli.output(&["daemon", "start"]).map(drop),
-        Action::Stop => cli.output(&["daemon", "stop"]).map(drop),
-        Action::Restart => cli.output(&["daemon", "restart"]).map(drop),
-        Action::Reload => cli.output(&["reload"]).map(drop),
-        Action::OpenWebUi => open_detached(
-            &snapshot
-                .and_then(Snapshot::known)
-                .and_then(|daemon| daemon.web_ui_url())
-                .context("the daemon is not serving a WebUI")?,
-        ),
-        Action::OpenDaemonConfig => open_detached(&cli.home().join(home::CONFIG)),
-        Action::OpenLog => open_detached(
-            &snapshot
-                .and_then(Snapshot::known)
-                .context("the daemon's config is not available")?
-                .config
-                .log_path,
-        ),
-        Action::SetPassword
-        | Action::Pair
-        | Action::OpenSettings
-        | Action::OpenDaemonSettings
-        | Action::EnableWebUi
-        | Action::Quit => {
-            bail!("{action:?} is handled by the app, not executed")
+impl LifecycleCommand {
+    /// Runs the command to completion. Success means paseo exited cleanly, not that the
+    /// daemon is in any particular state: only an observation says that.
+    pub fn run(self, cli: &Cli) -> Result<()> {
+        let args: &[&str] = match self {
+            LifecycleCommand::Start => &["daemon", "start"],
+            LifecycleCommand::Stop => &["daemon", "stop"],
+            LifecycleCommand::Restart => &["daemon", "restart"],
+            LifecycleCommand::Reload => &["reload"],
+        };
+        cli.output(args).map(drop)
+    }
+}
+
+impl External {
+    pub fn open(self, cli: &Cli, snapshot: Option<&Snapshot>) -> Result<()> {
+        let daemon = snapshot.and_then(Snapshot::known);
+        match self {
+            External::WebUi => open_detached(
+                &daemon
+                    .and_then(|daemon| daemon.web_ui_url())
+                    .context("the daemon is not serving a WebUI")?,
+            ),
+            External::DaemonConfig => open_detached(&cli.home().join(home::CONFIG)),
+            External::Log => open_detached(
+                &daemon
+                    .context("the daemon's config is not available")?
+                    .config
+                    .log_path,
+            ),
         }
     }
 }

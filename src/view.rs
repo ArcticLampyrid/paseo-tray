@@ -4,7 +4,7 @@
 use crate::{
     daemon::{Daemon, Snapshot, State, Status},
     icon::Tone,
-    state::AppState,
+    state::{AppState, InFlight, MutationKind, TargetId},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17,7 +17,8 @@ pub struct View {
     /// Daemon is running or starting, so Stop (not Start) is offered.
     pub daemon_up: bool,
     pub can_control: bool,
-    /// Running and idle: commands that need a live daemon are enabled.
+    /// Running, as currently observed, and idle: commands that need a live daemon are
+    /// enabled.
     pub live: bool,
     /// The WebUI feature is enabled in the daemon's config.
     pub web_ui: bool,
@@ -31,10 +32,13 @@ pub struct View {
 }
 
 pub fn view(state: &AppState) -> View {
-    let status = state.status();
+    let status = status(state);
     let daemon = state.snapshot.as_ref().and_then(Snapshot::known);
-    let idle = state.busy.is_none();
+    let idle = state.in_flight.is_none();
+    // Controls follow a current observation; what is merely shown may be the last one seen.
     let observed = state.observed();
+    let seen = state.snapshot.as_ref().map(Snapshot::status);
+    let live = idle && observed == Some(Status::Running);
     let error = state.last_error.as_ref().or(match &state.snapshot {
         Some(Snapshot::Unavailable(reason)) => Some(reason),
         _ => None,
@@ -53,19 +57,54 @@ pub fn view(state: &AppState) -> View {
             }
         ),
         error_line: error.map_or_else(String::new, |e| format!("Error: {}", summarize(e))),
-        daemon_up: matches!(observed, Some(Status::Running | Status::Starting)),
+        daemon_up: matches!(seen, Some(Status::Running | Status::Starting)),
         can_control: idle
             && matches!(
                 observed,
                 Some(Status::Running | Status::Starting | Status::Stopped)
             ),
-        live: idle && observed == Some(Status::Running),
+        live,
         web_ui: daemon.is_some_and(|d| d.config.web_ui_enabled),
-        web_ui_open: idle && daemon.is_some_and(|d| d.web_ui_url().is_some()),
+        web_ui_open: live && daemon.is_some_and(|d| d.web_ui_url().is_some()),
         daemon_known: daemon.is_some(),
         quit_stops_daemon: state.settings.auto_stop_daemon,
         tone: Tone::of(status),
         tooltip: format!("Paseo daemon: {}", status.label()),
+    }
+}
+
+/// The status shown: the transition of the mutation running, or of the finished one not yet
+/// observed after it, else what was last seen.
+pub fn status(state: &AppState) -> Status {
+    (state.activity().and_then(transition))
+        .or_else(|| state.snapshot.as_ref().map(Snapshot::status))
+        .unwrap_or(Status::Checking)
+}
+
+/// Config changes have none: the daemon's own status says how it is meanwhile.
+fn transition(kind: MutationKind) -> Option<Status> {
+    match kind {
+        MutationKind::Start => Some(Status::Starting),
+        MutationKind::Stop => Some(Status::Stopping),
+        MutationKind::Restart => Some(Status::Restarting),
+        MutationKind::Reload => Some(Status::Reloading),
+        MutationKind::SavePassword | MutationKind::ApplyConfig | MutationKind::EnableRelay => None,
+    }
+}
+
+/// What a dialog bound to a target shows of the mutation slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialogView {
+    /// The dialog's own kind of mutation runs for its target.
+    pub busy: bool,
+    /// A mutation of its target may start now, so its save (or restart) is enabled.
+    pub idle: bool,
+}
+
+pub fn dialog(state: &AppState, target: TargetId, kind: MutationKind) -> DialogView {
+    DialogView {
+        busy: state.in_flight == Some(InFlight { target, kind }),
+        idle: state.accepts_mutation(target),
     }
 }
 
@@ -89,7 +128,12 @@ fn summarize(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::Settings, home::Config};
+    use crate::{
+        actions::Action,
+        config::Settings,
+        home::Config,
+        state::{update, Event, Mutation},
+    };
 
     fn with(state: State, web_ui_enabled: bool) -> AppState {
         let mut app = AppState::new(
@@ -152,13 +196,77 @@ mod tests {
         assert_eq!(v.tone, Tone::Idle);
     }
 
+    fn chose(state: &AppState, action: Action) -> AppState {
+        update(state, Event::Chose(action)).0
+    }
+
+    fn mutated(state: &AppState) -> AppState {
+        let InFlight { target, kind } = state.in_flight.unwrap();
+        let event = Event::Mutated {
+            target,
+            kind,
+            error: None,
+        };
+        update(state, event).0
+    }
+
     #[test]
     fn busy_overrides_status_and_locks_controls() {
-        let mut state = with(running(), true);
-        state.busy = Some(Status::Restarting);
+        let state = chose(&with(running(), true), Action::Restart);
         let v = view(&state);
         assert_eq!(v.status_line, "🟡 Status: restarting…");
-        assert!(!v.can_control && !v.live);
+        assert!(!v.can_control && !v.live && !v.web_ui_open);
+    }
+
+    /// After a start the last observation still says stopped: the transition stays up and
+    /// the controls stay locked until a poll shows the daemon after it.
+    #[test]
+    fn a_finished_command_shows_its_transition_until_observed() {
+        let state = mutated(&chose(&with(State::Stopped, true), Action::Start));
+        let v = view(&state);
+        assert_eq!(v.status_line, "🟡 Status: starting…");
+        assert!(!v.daemon_up && !v.can_control, "Start daemon, disabled");
+        assert_eq!(view(&state), v);
+    }
+
+    #[test]
+    fn a_config_save_keeps_the_status_and_locks_controls() {
+        let mut state = with(running(), true);
+        let target = state.target;
+        state = update(
+            &state,
+            Event::Request {
+                target,
+                mutation: Mutation::EnableRelay,
+            },
+        )
+        .0;
+        let v = view(&state);
+        assert_eq!(v.status_line, "🟢 Status: running");
+        assert!(v.daemon_up && !v.can_control && !v.live);
+        assert_eq!(
+            dialog(&state, target, MutationKind::EnableRelay),
+            DialogView {
+                busy: true,
+                idle: false
+            }
+        );
+        assert_eq!(
+            dialog(&state, target, MutationKind::SavePassword),
+            DialogView {
+                busy: false,
+                idle: false
+            }
+        );
+        let state = mutated(&state);
+        assert_eq!(view(&state).status_line, "🟢 Status: running");
+        assert_eq!(
+            dialog(&state, target, MutationKind::EnableRelay),
+            DialogView {
+                busy: false,
+                idle: true
+            }
+        );
     }
 
     #[test]

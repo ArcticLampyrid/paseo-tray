@@ -32,7 +32,10 @@ another port ([docs/development.md](docs/development.md)).
   through `Cli::argv`.
 - **Immutable by default.** State is cloned and replaced. Other threads reach the UI only
   by sending events or via `upgrade_in_event_loop`.
-- **Never block the event loop.** Anything that shells out runs via `Effect::Spawn`.
+- **Never block the event loop.** Anything that shells out runs on a worker started by an
+  `Effect` (`Mutate`, `OpenExternal`).
+- **One daemon mutation at a time, owned by the reducer.** Every change to the daemon or its
+  config is a `Mutation` that `update` admits, and only its completion event releases it.
 - **Mirror paseo, don't reinvent it.** Where the tray reproduces paseo's behaviour (for
   example the password scheme), follow upstream and note the source in the docs.
 - **Fail safe.** Unrecognised daemon output is "unavailable", never "stopped". Shutdown

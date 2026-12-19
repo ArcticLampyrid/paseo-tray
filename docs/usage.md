@@ -34,8 +34,11 @@ right-click):
   marked "(configured)", while stopped) and whether the relay is enabled ("unknown" while
   the daemon is unavailable). Clicking either opens the daemon settings.
 - **Start / Stop daemon**, **Restart daemon**, **Reload config**: restart and reload are
-  available only while the daemon is running. While one of these commands runs, the status
-  shows the transition (for example "restarting…") and the controls are disabled.
+  available only while the daemon is running. While one of these commands runs, and until
+  the daemon has been checked again after it, the status shows the transition (for example
+  "restarting…") and the controls are disabled. Only one daemon command or save runs at a
+  time: while one does, the others (including Save in the password, pairing and daemon
+  settings windows) are disabled.
 - **Open WebUI**: available when the WebUI is enabled in the daemon config. When it is
   not, the item is shown greyed out as "Open WebUI (disabled)", with an **Enable WebUI…**
   item below it that opens the daemon settings with the WebUI box already ticked.
@@ -52,7 +55,9 @@ right-click):
   - *View daemon log*.
 - **Quit**: stops the daemon first if the "stop daemon when the tray quits" setting is on,
   and lets a launch-at-login change still in progress (and any saved after it) finish;
-  daemon commands are ignored meanwhile. On Unix, SIGINT and SIGTERM do the same. On
+  daemon commands are ignored meanwhile. A command or save already running finishes first,
+  and the daemon is checked again before the tray decides whether to stop it. The stop is
+  tried once: if it fails, the tray quits anyway. On Unix, SIGINT and SIGTERM do the same. On
   Windows, logging off, restarting and shutting down do the same: Windows waits (showing
   "Stopping the Paseo daemon…") while the daemon stops, for up to 20 seconds (the tray's
   own limit; Windows may end hidden apps sooner, especially on shutdown), and lets you

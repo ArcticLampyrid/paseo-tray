@@ -1,9 +1,10 @@
-//! Slint dialogs. Each `open_*` builds a fresh window, wires its callbacks, and
-//! returns the handle (the caller keeps it alive). Blocking work runs on worker
-//! threads and reports back through the event loop.
+//! Slint dialogs. Each `open` builds a fresh window, wires its callbacks, and returns the
+//! handle (the caller keeps it alive). Dialogs only present: a change to the daemon is
+//! sent to `state::update` as a request, and its outcome comes back through a presenter.
+//! Blocking reads run on worker threads and report back through the event loop.
 
 use crate::{
-    actions::Action,
+    actions::{External, LifecycleCommand},
     app::send,
     autostart::{self, LaunchAtLogin},
     cli::Cli,
@@ -11,12 +12,15 @@ use crate::{
     daemon_config::{self, Field, Form, Group, Kind, FIELDS},
     home,
     pairing::{self, Offer},
-    password,
-    state::Event,
+    password::{self, Password},
+    state::{Event, Mutation, MutationKind, TargetId},
+    view::DialogView,
     DaemonDialog, FieldRow, GroupRow, PairDialog, PasswordDialog, SettingsDialog,
 };
 use anyhow::Result;
-use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel, Weak};
+use slint::{
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
 use std::{
     cell::RefCell,
     path::PathBuf,
@@ -28,35 +32,79 @@ use std::{
     thread,
 };
 
+/// A dialog that acts on one daemon. Everything it sends names its target, so a click
+/// that arrives after a switch cannot reach the next daemon; `app` closes it on a switch
+/// and renders the mutation slot into it after every event.
+pub trait Bound {
+    /// The mutation the dialog asks for, whose progress it shows.
+    const KIND: MutationKind;
+    fn target(&self) -> TargetId;
+    fn render(&self, view: DialogView);
+    fn close(&self);
+}
+
+fn request(target: TargetId, mutation: Mutation) {
+    let _ = send(Event::Request { target, mutation });
+}
+
+fn restart(target: TargetId) -> impl Fn() + 'static {
+    move || request(target, Mutation::Command(LifecycleCommand::Restart))
+}
+
 // ---- password ---------------------------------------------------------------
 
-pub fn open_password(cli: Cli) -> Result<PasswordDialog> {
-    let dialog = PasswordDialog::new()?;
-    dialog.on_dismiss(close_on(&dialog));
-    dialog.on_restart_daemon(|| {
-        let _ = send(Event::Chose(Action::Restart));
-    });
-    let weak = dialog.as_weak();
-    dialog.on_submit(move |password, confirm| {
-        let Some(dialog) = weak.upgrade() else { return };
-        if let Err(problem) = validate_password(&password, &confirm) {
-            dialog.set_message(problem.into());
-            return;
-        }
-        dialog.set_busy(true);
-        dialog.set_message(SharedString::new());
-        let (cli, weak, password) = (cli.clone(), weak.clone(), password.to_string());
-        thread::spawn(move || {
-            let result = password::save(&cli, &password);
-            let _ = weak.upgrade_in_event_loop(move |dialog| finish_password(&dialog, result));
+pub struct PasswordWindow {
+    target: TargetId,
+    dialog: PasswordDialog,
+}
+
+impl PasswordWindow {
+    pub fn open(target: TargetId) -> Result<PasswordWindow> {
+        let dialog = PasswordDialog::new()?;
+        dialog.on_dismiss(close_on(&dialog));
+        dialog.on_restart_daemon(restart(target));
+        let weak = dialog.as_weak();
+        dialog.on_submit(move |password, confirm| {
+            let Some(dialog) = weak.upgrade() else { return };
+            match validate_password(&password, &confirm) {
+                Ok(password) => {
+                    dialog.set_message(SharedString::new());
+                    request(target, Mutation::SavePassword(password));
+                }
+                Err(problem) => dialog.set_message(problem.into()),
+            }
         });
-    });
-    dialog.show()?;
-    Ok(dialog)
+        dialog.show()?;
+        Ok(PasswordWindow { target, dialog })
+    }
+
+    /// Shows the outcome of a save, if the dialog is still there.
+    pub fn presenter(&self) -> impl FnOnce(Result<password::Outcome>) + Send + 'static {
+        let weak = self.dialog.as_weak();
+        move |result| {
+            let _ = weak.upgrade_in_event_loop(move |dialog| finish_password(&dialog, result));
+        }
+    }
+}
+
+impl Bound for PasswordWindow {
+    const KIND: MutationKind = MutationKind::SavePassword;
+
+    fn target(&self) -> TargetId {
+        self.target
+    }
+
+    fn render(&self, view: DialogView) {
+        self.dialog.set_busy(view.busy);
+        self.dialog.set_idle(view.idle);
+    }
+
+    fn close(&self) {
+        let _ = self.dialog.hide();
+    }
 }
 
 fn finish_password(dialog: &PasswordDialog, result: Result<password::Outcome>) {
-    dialog.set_busy(false);
     dialog.set_password(SharedString::new());
     dialog.set_confirm(SharedString::new());
     match result {
@@ -64,76 +112,98 @@ fn finish_password(dialog: &PasswordDialog, result: Result<password::Outcome>) {
             dialog.set_success(true);
             dialog.set_restart_needed(outcome.restart_needed());
             dialog.set_message(outcome.message().into());
-            let _ = send(Event::Refresh);
         }
         Err(e) => dialog.set_message(format!("{e:#}").into()),
     }
 }
 
-fn validate_password(password: &str, confirm: &str) -> Result<(), &'static str> {
-    if password.is_empty() {
-        Err("Password cannot be empty")
-    } else if password.len() > password::MAX_PASSWORD_BYTES {
-        Err("Password is too long (at most 72 bytes)")
-    } else if password != confirm {
-        Err("Passwords do not match")
+fn validate_password(password: &str, confirm: &str) -> Result<Password, &'static str> {
+    let checked = Password::new(password.to_owned())?;
+    if password == confirm {
+        Ok(checked)
     } else {
-        Ok(())
+        Err("Passwords do not match")
     }
 }
 
 // ---- pairing ----------------------------------------------------------------
 
-pub fn open_pair(cli: Cli) -> Result<PairDialog> {
-    let dialog = PairDialog::new()?;
-    dialog.on_dismiss(close_on(&dialog));
-    let weak = dialog.as_weak();
-    let latest = Arc::new(AtomicU64::new(0));
-    dialog.on_enable_relay({
-        let (cli, weak, latest) = (cli.clone(), weak.clone(), latest.clone());
-        move || load_offer(&cli, &weak, &latest, true)
-    });
-    dialog.show()?;
-    load_offer(&cli, &weak, &latest, false);
-    Ok(dialog)
+/// An offer as fetched, with its QR code. The pixel buffer is `Send`; the `Image` wrapping
+/// it is built on the UI thread.
+pub type Fetched = Result<(Offer, Option<SharedPixelBuffer<Rgba8Pixel>>)>;
+
+pub fn fetch_offer(cli: &Cli, enable_relay: bool) -> Fetched {
+    pairing::fetch(cli, enable_relay).and_then(|offer| match offer {
+        Offer::Ready { url } => pairing::qr_pixels(&url).map(|qr| (Offer::Ready { url }, Some(qr))),
+        Offer::RelayDisabled => Ok((Offer::RelayDisabled, None)),
+    })
 }
 
-/// Fetches an offer on a worker thread. Each request takes a ticket from `latest`, and a
-/// response is shown only if its ticket is still the newest, so a slow earlier request
-/// cannot overwrite a later one.
-fn load_offer(cli: &Cli, weak: &Weak<PairDialog>, latest: &Arc<AtomicU64>, enable_relay: bool) {
-    let ticket = latest.fetch_add(1, Ordering::SeqCst) + 1;
-    let latest = latest.clone();
-    if let Some(dialog) = weak.upgrade() {
-        dialog.set_loading(true);
-        dialog.set_message(SharedString::new());
+pub struct PairWindow {
+    target: TargetId,
+    dialog: PairDialog,
+    /// The newest request's ticket: see `presenter`.
+    latest: Arc<AtomicU64>,
+}
+
+impl PairWindow {
+    /// Opens the dialog and fetches an offer, read-only, outside the mutation slot.
+    pub fn open(cli: Cli, target: TargetId) -> Result<PairWindow> {
+        let dialog = PairDialog::new()?;
+        dialog.on_dismiss(close_on(&dialog));
+        dialog.on_enable_relay(move || request(target, Mutation::EnableRelay));
+        dialog.show()?;
+        let window = PairWindow {
+            target,
+            dialog,
+            latest: Arc::default(),
+        };
+        let present = window.presenter();
+        thread::spawn(move || present(fetch_offer(&cli, false)));
+        Ok(window)
     }
-    let (cli, weak) = (cli.clone(), weak.clone());
-    thread::spawn(move || {
-        // The QR pixel buffer is `Send`; the `Image` wrapping it is built on the UI thread.
-        let result = pairing::fetch(&cli, enable_relay).and_then(|offer| match offer {
-            Offer::Ready { url } => {
-                pairing::qr_pixels(&url).map(|qr| (Offer::Ready { url }, Some(qr)))
-            }
-            Offer::RelayDisabled => Ok((Offer::RelayDisabled, None)),
-        });
-        let _ = weak.upgrade_in_event_loop(move |dialog| {
-            if latest.load(Ordering::SeqCst) == ticket {
-                show_offer(&dialog, result);
-            }
-        });
-    });
+
+    /// Starts a request: shows the dialog loading, and returns what shows its offer. Each
+    /// request takes a ticket, and an offer is shown only if its ticket is still the newest,
+    /// so a slow earlier request cannot overwrite a later one.
+    pub fn presenter(&self) -> impl FnOnce(Fetched) + Send + 'static {
+        let ticket = self.latest.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dialog.set_loading(true);
+        self.dialog.set_message(SharedString::new());
+        let (weak, latest) = (self.dialog.as_weak(), self.latest.clone());
+        move |fetched| {
+            let _ = weak.upgrade_in_event_loop(move |dialog| {
+                if latest.load(Ordering::SeqCst) == ticket {
+                    show_offer(&dialog, fetched);
+                }
+            });
+        }
+    }
 }
 
-fn show_offer(
-    dialog: &PairDialog,
-    result: Result<(Offer, Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>)>,
-) {
+impl Bound for PairWindow {
+    const KIND: MutationKind = MutationKind::EnableRelay;
+
+    fn target(&self) -> TargetId {
+        self.target
+    }
+
+    /// Progress shows as loading, which every request sets.
+    fn render(&self, view: DialogView) {
+        self.dialog.set_idle(view.idle);
+    }
+
+    fn close(&self) {
+        let _ = self.dialog.hide();
+    }
+}
+
+fn show_offer(dialog: &PairDialog, fetched: Fetched) {
     dialog.set_loading(false);
     dialog.set_needs_relay(false);
     dialog.set_message_is_error(false);
     dialog.set_url(SharedString::new());
-    match result {
+    match fetched {
         Ok((Offer::Ready { url }, qr)) => {
             dialog.set_url(url.into());
             dialog.set_qr(qr.map(Image::from_rgba8).unwrap_or_default());
@@ -159,24 +229,63 @@ fn show_offer(
 
 // ---- daemon settings --------------------------------------------------------
 
-pub fn open_daemon(cli: Cli, enable_web_ui: bool) -> Result<DaemonDialog> {
-    let dialog = DaemonDialog::new()?;
-    dialog.on_dismiss(close_on(&dialog));
-    dialog.on_open_config(|| {
-        let _ = send(Event::Chose(Action::OpenDaemonConfig));
-    });
-    dialog.on_restart_daemon(|| {
-        let _ = send(Event::Chose(Action::Restart));
-    });
-    let form = home::ConfigDocument::read(cli.home())
-        .map(|config| daemon_config::read(&config.into_value()));
-    load_daemon(&dialog, form, cli, enable_web_ui);
-    dialog.show()?;
-    Ok(dialog)
+pub struct DaemonWindow {
+    target: TargetId,
+    dialog: DaemonDialog,
+}
+
+impl DaemonWindow {
+    pub fn open(cli: Cli, target: TargetId, enable_web_ui: bool) -> Result<DaemonWindow> {
+        let dialog = DaemonDialog::new()?;
+        dialog.on_dismiss(close_on(&dialog));
+        dialog.on_open_config(move || {
+            let external = External::DaemonConfig;
+            let _ = send(Event::OpenExternal { target, external });
+        });
+        dialog.on_restart_daemon(restart(target));
+        dialog.show()?;
+        // Reading `config.json` waits on the disk: the dialog shows it is loading meanwhile.
+        let weak = dialog.as_weak();
+        thread::spawn(move || {
+            let form = home::ConfigDocument::read(cli.home())
+                .map(|config| daemon_config::read(&config.into_value()));
+            let _ = weak.upgrade_in_event_loop(move |dialog| {
+                load_daemon(&dialog, form, target, enable_web_ui)
+            });
+        });
+        Ok(DaemonWindow { target, dialog })
+    }
+
+    /// Shows the outcome of a save, if the dialog is still there.
+    pub fn presenter(
+        &self,
+    ) -> impl FnOnce(Result<daemon_config::Saved, daemon_config::Failed>) + Send + 'static {
+        let weak = self.dialog.as_weak();
+        move |result| {
+            let _ = weak.upgrade_in_event_loop(move |dialog| finish_daemon(&dialog, result));
+        }
+    }
+}
+
+impl Bound for DaemonWindow {
+    const KIND: MutationKind = MutationKind::ApplyConfig;
+
+    fn target(&self) -> TargetId {
+        self.target
+    }
+
+    fn render(&self, view: DialogView) {
+        self.dialog.set_busy(view.busy);
+        self.dialog.set_idle(view.idle);
+    }
+
+    fn close(&self) {
+        let _ = self.dialog.hide();
+    }
 }
 
 /// Fills the form from the config as read and wires the callbacks that need it.
-fn load_daemon(dialog: &DaemonDialog, result: Result<Form>, cli: Cli, enable_web_ui: bool) {
+fn load_daemon(dialog: &DaemonDialog, result: Result<Form>, target: TargetId, enable_web_ui: bool) {
     let initial = match result {
         Ok(form) => form,
         Err(e) => {
@@ -238,13 +347,8 @@ fn load_daemon(dialog: &DaemonDialog, result: Result<Form>, cli: Cli, enable_web
             let _ = dialog.hide();
             return;
         }
-        dialog.set_busy(true);
         dialog.set_message(SharedString::new());
-        let (cli, weak) = (cli.clone(), weak.clone());
-        thread::spawn(move || {
-            let result = daemon_config::apply(&cli, &edits);
-            let _ = weak.upgrade_in_event_loop(move |dialog| finish_daemon(&dialog, result));
-        });
+        request(target, Mutation::ApplyConfig(edits));
     });
 }
 
@@ -269,7 +373,6 @@ fn finish_daemon(
     dialog: &DaemonDialog,
     result: Result<daemon_config::Saved, daemon_config::Failed>,
 ) {
-    dialog.set_busy(false);
     match result {
         Ok(saved) => {
             dialog.set_success(true);
@@ -283,8 +386,6 @@ fn finish_daemon(
         }
         Err(failed) => dialog.set_message(failed.message().into()),
     }
-    // Even a failed save may have changed what the daemon runs with.
-    let _ = send(Event::Refresh);
 }
 
 // ---- settings ---------------------------------------------------------------
@@ -310,8 +411,10 @@ pub fn open_settings(current: &Settings, launch_at_login: LaunchAtLogin) -> Resu
             auto_start: dialog.get_auto_start(),
             auto_stop: dialog.get_auto_stop(),
         };
+        // Closed only once `update` accepts the settings; a refusal shows here.
         match apply_form(form) {
             Ok(settings) => {
+                dialog.set_message(SharedString::new());
                 let _ = send(Event::SettingsSaved {
                     settings,
                     launch_at_login: LaunchAtLogin::from_choices(
@@ -319,7 +422,6 @@ pub fn open_settings(current: &Settings, launch_at_login: LaunchAtLogin) -> Resu
                         dialog.get_launch_as_admin(),
                     ),
                 });
-                let _ = dialog.hide();
             }
             Err(problem) => dialog.set_message(problem.into()),
         }
@@ -395,7 +497,7 @@ mod tests {
     fn password_validation() {
         assert_eq!(validate_password("", ""), Err("Password cannot be empty"));
         assert_eq!(validate_password("a", "b"), Err("Passwords do not match"));
-        assert_eq!(validate_password("a", "a"), Ok(()));
+        assert_eq!(validate_password("a", "a"), Password::new("a".into()));
         let long = "x".repeat(73);
         assert!(validate_password(&long, &long).is_err());
     }
